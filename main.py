@@ -47,7 +47,7 @@ CONTENT_FLOW = {
 def get_best_models():
     print("[1/6] 최고 모델 라인업 탐색 중...")
     url = f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}"
-    default_models = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"]
+    default_models = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-2.5-pro", "gemini-2.5-flash"]
 
     try:
         res = requests.get(url, timeout=10).json()
@@ -61,29 +61,44 @@ def get_best_models():
             return default_models
 
         priorities = [
+            "gemini-3.8-flash",
+            "gemini-3.6-flash",
+            "gemini-3.1-pro-preview",
+            "gemini-3.5-flash-lite",
+            "gemini-2.5-pro",
             "gemini-2.5-flash",
             "gemini-2.5-flash-lite",
-            "gemini-2.5-pro",
-            "gemini-2.5-flash-preview",
         ]
+
+        exclude_keywords = ("tts", "image", "embedding", "vision", "live", "audio", "transcribe", "omni")
 
         best_models = []
         seen = set()
         for p in priorities:
             for m in available:
-                if p in m and "tts" not in m and "image" not in m and "embedding" not in m and m not in seen:
+                if p in m and not any(ex in m for ex in exclude_keywords) and m not in seen:
                     best_models.append(m)
                     seen.add(m)
 
         if best_models:
             print(f"선택된 텍스트 전용 모델 리스트: {best_models[:5]}")
-            return best_models
+            return best_models[:5]
 
         return default_models
 
     except Exception as e:
         print(f"모델 리스트 호출 실패: {e} -> 기본 리스트 사용")
         return default_models
+
+
+def extract_candidate_text(candidate):
+    parts = candidate.get('content', {}).get('parts', [])
+    text_parts = [p.get('text', '') for p in parts if 'text' in p and not p.get('thought')]
+    if text_parts:
+        return "".join(text_parts)
+    if parts and 'text' in parts[0]:
+        return parts[0]['text']
+    return ""
 
 
 def prioritize_keywords(keywords):
@@ -167,6 +182,47 @@ def create_map_embed(location):
         <a href="{map_link}" target="_blank" style="display:inline-block; margin-top:15px; padding:12px 25px; background-color:#3498db; color:#fff; font-weight:bold; font-size:16px; border-radius:8px; text-decoration:none; box-shadow: 0 2px 5px rgba(0,0,0,0.2);">🗺️ {safe_location} 지도를 클릭해서 위치를 참고하세요 (새창 열기)</a>
     </div>
     '''
+
+
+def create_geo_schema(title, meta_desc, faqs):
+    now_iso = datetime.now().strftime("%Y-%m-%d")
+    schemas = [
+        {
+            "@context": "https://schema.org",
+            "@type": "Article",
+            "headline": title,
+            "description": meta_desc,
+            "datePublished": now_iso,
+            "dateModified": now_iso,
+            "author": {"@type": "Organization", "name": "여행가의 자료실"}
+        }
+    ]
+
+    valid_faqs = []
+    if isinstance(faqs, list):
+        for item in faqs[:5]:
+            if isinstance(item, dict) and item.get("q") and item.get("a"):
+                valid_faqs.append({
+                    "@type": "Question",
+                    "name": str(item["q"]).strip(),
+                    "acceptedAnswer": {
+                        "@type": "Answer",
+                        "text": str(item["a"]).strip()
+                    }
+                })
+
+    if valid_faqs:
+        schemas.append({
+            "@context": "https://schema.org",
+            "@type": "FAQPage",
+            "mainEntity": valid_faqs
+        })
+
+    schema_tags = []
+    for s in schemas:
+        json_str = json.dumps(s, ensure_ascii=False).replace("</", "<\\/")
+        schema_tags.append(f'<script type="application/ld+json">{json_str}</script>')
+    return "\n".join(schema_tags)
 
 
 def insert_html_at_pos(html_content, insert_str, pos):
@@ -385,7 +441,9 @@ def generate_master_content(keyword, target_blog_url, scraped_data, title_guide,
 절대 백과사전처럼 포괄적인 장단점이나 뻔한 소개를 줄줄이 나열하지 마라!
 특정 타겟(예: 가족 여행객, 뚜벅이)이나 특정 상황(예: 수수료 폭탄 방지, 환불 꿀팁, 사기 피하기) 중 딱 **하나의 뾰족한 주제(Niche)**에만 딥다이브(Deep-dive)해서 써라.
 
-[앵무새 방지 및 자연스러운 톤 지침]:
+[GEO(AI 검색엔진 최적화) 및 앵무새 방지·자연스러운 톤 지침]:
+- 글 맨 앞에는 반드시 `<div class='intro'>...</div>` 박스를 두고, 독자와 AI 검색엔진이 바로 인용할 수 있도록 핵심 결론(조건, 비용, 소요시간 등 구체적 수치 포함)을 2~3문장으로 명확하게 요약하라.
+- 각 소제목(<h2>) 아래 첫 문장은 질문에 대한 직접적인 답이 되도록 명확하게 작성하고, 근거(수치, 규정, 기준)를 반드시 붙여라.
 - "결론부터 말하면", "핵심은 단 하나" 같은 고정된 문구를 매번 첫 문장에 쓰지 마세요.
 - 독자의 고민에 공감하며 자연스럽게 말을 거는 서론으로 시작하세요. (예: "저도 이거 찾느라 고생했는데 드디어 알아냈어요", "직접 써보니 의외로 이 부분이 중요하더라고요")
 - 기계적인 인사는 빼고, 독자에게 즉시 이득이 되는 정보로 시원하게 본론을 여세요.
@@ -393,22 +451,24 @@ def generate_master_content(keyword, target_blog_url, scraped_data, title_guide,
 [10개 블로그 분석 데이터]:
 {scraped_data}
 
-[미션]: 독자가 즉시 '결정'을 하도록 유도하는, 4,000자~6,000자 분량의 초고밀도 전환형 포스팅을 작성하라.
+[미션]: 독자가 즉시 '결정'을 하도록 유도하는, 4,000자~5,500자 분량의 초고밀도 전환형 포스팅을 작성하라. 반드시 마지막 FAQ와 결론까지 중간에 끊기지 않고 끝까지 완성하라.
 **강력한 모방 및 진화 지시:** 위 10개 블로그 데이터를 베이스로 삼되, 원본에 노출된 '특정 날짜, 타인의 실명, 개인적인 에피소드'는 100% 가공하여 네 페르소나에 맞는 **'새로운 나의 경험담'**으로 완전히 탈바꿈시켜라. 경쟁 글의 장점은 흡수하되, 남의 글을 복사한 티가 절대 나면 안 된다. 더 디테일하고 발전된 형태의 정보를 제공하라. 또한 현재 시점({now_year}년 {now_month}월)과 계절에 맞는 최신 정보와 날짜를 기준으로 작성하고, 2024년·2025년 등 과거 연도나 현재 계절과 맞지 않는 과거 월은 절대 표기하지 마라.
 
 [핵심 강제 지시사항 - 순수 HTML만 반환 (JSON 포장 절대 금지)]:
 1. **HTML 포맷 및 목차(TOC) 강제 (매우 중요)**:
   - 마크다운(`##`, `**`) 절대 금지! 오직 순수 HTML 태그만 사용.
-  - 본문 서론 다음에는 반드시 `<nav><div class='toc-title'>목차</div><ul>...</ul></nav>` 형태의 목차를 작성하라.
+  - `<div class='intro'>...</div>` 서론 요약 박스 다음에는 반드시 `<nav><div class='toc-title'>목차</div><ul>...</ul></nav>` 형태의 목차를 작성하라.
   - 목차의 링크는 `<a href='#sec1'>` 형태로 앵커를 달고, 본문의 소제목 <h2> 태그에는 반드시 `<h2 id='sec1'>` 처럼 id를 일치시켜 클릭 시 정확히 이동하게 하라.
 2. **문맥형 최신 내부링크 (무조건 3개 자연 삽입 강제)**:
   - 'Related:' 같은 단독 문단 절대 금지. 문장 안에 [내 블로그 다른 글 리스트] 중 3개를 골라 자연스럽게 버튼 스타일로 녹여라.
   - 직접 <a>태그를 만들지 말고 반드시 `자세한 내용은 [내부링크_0]를 참고하세요.` 와 같이 기호로만 적어라.
-3. **중간 CTA (수익 전환 포인트)**: 본문 중간에 클릭을 유도하는 링크를 1개 이상 배치하라. 그리고 무조건 유효한 링크주소로 할 것 (예: 👉 지금 가장 많이 쓰는 요금제 확인하기)
+3. **중간 CTA (수익 전환 포인트)**: 본문 중간에 클릭을 유도하는 링크를 1개 이상 배치하라. 그리고 무조건 유효한 링크주소(구글 검색 URL 등)로 할 것 (예: 👉 지금 가장 많이 쓰는 요금제 확인하기)
 4. **무조건 접속되는 오류 없이 안전한 구글 외부 링크 (무조건 문맥에 맞는 링크 3개 강제)**:
   - 가짜 오류 URL 방지를 위해, 모든 외부 링크는 **반드시 구글 검색 결과 URL** 또는 **구글 맵 검색 URL**로만 정확히 3개 작성하라.
   - 예시: `<a href='https://www.google.com/search?q=관련+검색어' target='_blank' class='ext-link'>관련 최신정보 구글 검색하기 <span style='font-size:12px;'>(👉클릭하면 이동)</span></a>`
-5. **결정 버튼**: 본문 맨 마지막에 `<h2 id='conclusion'>결론: 그래서 뭐 쓰라고? 또는 주제에 맞게 다른 말투로 쓸것 (상황별 추천)</h2>` 태그를 사용해라.
+5. **GEO용 FAQ 섹션 및 결정 버튼**:
+  - 본문 후반부에 `<h2 id='faq'>자주 묻는 질문 (FAQ)</h2>` 섹션을 만들고, 실제 검색자가 가장 많이 묻는 질문 3개와 명확한 단답형 답변을 `<h3>Q. ...</h3><p>A. ...</p>` 형태로 작성하라.
+  - 본문 맨 마지막에 `<h2 id='conclusion'>결론: 그래서 뭐 쓰라고? 또는 주제에 맞게 다른 말투로 쓸것 (상황별 추천)</h2>` 태그를 사용해라.
 6. **표(Table)와 리스트(List) 절대 엄수 (비교 시 무조건 표 사용)**:
   - 제품 비교나 장단점 설명 시 절대 줄글로 쓰지 말고, 반드시 `<div class='table-wrapper'><table>...</table></div>` 형태의 완벽한 HTML 표로 작성하라.
   - 텍스트 나열은 `<p>` 대신 `<ul><li>...</li></ul>`를 적극 활용해라.
@@ -428,11 +488,39 @@ def generate_master_content(keyword, target_blog_url, scraped_data, title_guide,
     for attempt, model_name in enumerate(models_to_try, 1):
         api_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
         try:
-            res = requests.post(api_url, json={"contents": [{"parts": [{"text": prompt_writer}]}]}, timeout=180)
+            res = requests.post(
+                api_url,
+                json={
+                    "contents": [{"parts": [{"text": prompt_writer}]}],
+                    "generationConfig": {
+                        "maxOutputTokens": 8192,
+                        "temperature": 0.7
+                    }
+                },
+                timeout=180
+            )
             res.raise_for_status()
-            draft_html = res.json()['candidates'][0]['content']['parts'][0]['text'].replace("```html", "").replace("```", "").strip()
+            res_json = res.json()
+            candidates = res_json.get('candidates', [])
+            if not candidates:
+                print(f"[경고] {model_name} 빈 응답 -> 다음 모델 재시도")
+                time.sleep(5)
+                continue
+
+            candidate = candidates[0]
+            finish_reason = candidate.get('finishReason', '')
+            text = extract_candidate_text(candidate).replace("```html", "").replace("```", "").strip()
+
+            if finish_reason == "MAX_TOKENS" or len(text) < 1500:
+                print(f"[경고] {model_name} 응답 끊김 감지 (finishReason={finish_reason}, len={len(text)}) -> 다음 모델 재시도")
+                time.sleep(5)
+                continue
+
+            draft_html = text
+            print(f"[성공] {model_name} 본문 생성 완료 (길이: {len(draft_html)}자)")
             break
         except Exception as e:
+            print(f"[재시도] {model_name} 호출 오류: {e}")
             if "503" in str(e) or "429" in str(e) or "unavailable" in str(e).lower():
                 time.sleep(15 * attempt)
             else:
@@ -442,10 +530,10 @@ def generate_master_content(keyword, target_blog_url, scraped_data, title_guide,
         return None
 
     prompt_editor = f"""
-당신은 완벽한 SEO 편집장입니다. 아래 작성된 [초안 블로그 본문]을 읽고, 메타데이터 JSON을 생성하라.
+당신은 완벽한 SEO/GEO 편집장입니다. 아래 작성된 [초안 블로그 본문]을 읽고, 메타데이터 JSON을 생성하라.
 
 [초안 블로그 본문]:
-{draft_html[:3000]} ... (중략)
+{draft_html[:3500]} ... (중략) ... {draft_html[-1500:]}
 
 **[최종 제목(title) 생성 특명 - 100% 자연스러운 한국어 문장]**:
 - 현재 시점은 {now_year}년 {now_month}월이다. 제목과 본문에 2024년, 2025년 등 과거 연도나 현재 계절과 맞지 않는 과거 월(예: 11월에 4월/5월)을 절대 표기하지 마세요.
@@ -465,10 +553,11 @@ JSON Keys:
 - title: 검색 의도에 맞춘 자연스럽고 클릭하고 싶은 정보형 제목 (과거 연도 및 기계적 어그로 금지)
 - meta_desc: 150자 요약
 - meta_keys: '{keyword}'가 포함된 쉼표 구분 키워드
-- slug: 영문 짧은 주소
+- slug: 영문 짧은 주소 (소문자, 하이픈만 사용)
 - summary: ["✈️ 짧은단어", "💰 짧은단어", "✅ 짧은단어"] (6글자 이하 3개)
 - map_location: 능동적 추론 장소명 1개
 - category: ["여행 교통 팁", "여행 쇼핑 팁", "여행 관광 팁", "여행 준비 팁", "여행 맛집 팁", "생활 정보 꿀팁"] 중 1개
+- faqs: 본문 FAQ를 기반으로 만든 배열 [{{"q": "질문1", "a": "명확한 답변1"}}, {{"q": "질문2", "a": "명확한 답변2"}}, {{"q": "질문3", "a": "명확한 답변3"}}]
 """
 
     print("[5/6] 2단계: 편집장 AI가 제목과 메타데이터(JSON)를 생성 중입니다...")
@@ -480,23 +569,33 @@ JSON Keys:
                 api_url,
                 json={
                     "contents": [{"parts": [{"text": prompt_editor}]}],
-                    "generationConfig": {"responseMimeType": "application/json"}
+                    "generationConfig": {
+                        "responseMimeType": "application/json",
+                        "maxOutputTokens": 2048
+                    }
                 },
                 timeout=180
             )
             res.raise_for_status()
-            parsed = json.loads(
-                res.json()['candidates'][0]['content']['parts'][0]['text']
+            candidates = res.json().get('candidates', [])
+            if not candidates:
+                time.sleep(5)
+                continue
+
+            raw_json = (
+                extract_candidate_text(candidates[0])
                 .replace("```json", "")
                 .replace("```", "")
                 .strip()
             )
+            parsed = json.loads(raw_json)
             if isinstance(parsed, list) and parsed:
                 parsed = parsed[0]
             if isinstance(parsed, dict) and parsed.get('title'):
                 final_data = parsed
                 break
-        except Exception:
+        except Exception as e:
+            print(f"[재시도] 편집장 {model_name} 오류: {e}")
             time.sleep(5)
 
     if not final_data:
@@ -607,6 +706,10 @@ def run_automation():
 
     content += ads_code
 
+    post_title = (data.get('title') or f"{keyword} 정리").strip()
+    meta_desc = (data.get('meta_desc') or '').strip()
+    schema_html = create_geo_schema(post_title, meta_desc or post_title, data.get('faqs', []))
+
     final_html = f"""
     <style>
         html {{ scroll-behavior: smooth; }}
@@ -641,6 +744,7 @@ def run_automation():
         .entry-content .intro {{ background: #f0f7ff; padding: 18px 22px; border-radius: 10px; border-left: 6px solid #3498db; margin-bottom: 30px; font-weight: bold; font-size: 17px; line-height: 1.7; }}
     </style>
     <div class="entry-content">{content}</div>
+    {schema_html}
     """
 
     chosen_category = data.get('category', '').strip()
@@ -659,7 +763,6 @@ def run_automation():
 
     try:
         slug_text = (data.get('slug') or 'auto-post').strip()
-        post_title = (data.get('title') or f"{keyword} 정리").strip()
         print(f"[6/6] 최종 업로드 중... ({slug_text})")
         temp_post = service.posts().insert(
             blogId=BLOG_ID,
@@ -669,7 +772,7 @@ def run_automation():
         service.posts().patch(
             blogId=BLOG_ID,
             postId=temp_post['id'],
-            body={"title": post_title, "content": final_html, "customMetaData": data.get('meta_desc', '')}
+            body={"title": post_title, "content": final_html, "customMetaData": meta_desc}
         ).execute()
         print(f"[완료] {post_title}")
     except Exception as e:
