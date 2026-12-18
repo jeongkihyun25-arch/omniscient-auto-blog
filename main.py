@@ -756,10 +756,6 @@ def run_automation():
 
     final_labels = [chosen_category]
 
-    sleep_time = random.randint(180, 600)
-    print(f"[System] {sleep_time}초 대기 후 발행합니다...")
-    time.sleep(sleep_time)
-
     if creds and creds.expired and creds.refresh_token:
         creds.refresh(Request())
     service = build('blogger', 'v3', credentials=creds)
