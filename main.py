@@ -47,7 +47,7 @@ CONTENT_FLOW = {
 def get_best_models():
     print("[1/6] 최고 모델 라인업 탐색 중...")
     url = f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}"
-    default_models = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-2.5-pro", "gemini-2.5-flash"]
+    default_models = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite"]
 
     try:
         res = requests.get(url, timeout=10).json()
@@ -61,16 +61,19 @@ def get_best_models():
             return default_models
 
         priorities = [
-            "gemini-3.8-flash",
-            "gemini-3.6-flash",
-            "gemini-3.1-pro-preview",
-            "gemini-3.5-flash-lite",
-            "gemini-2.5-pro",
+            "gemini-3-flash",
+            "gemini-3.1-flash",
+            "gemini-3-pro",
+            "gemini-3.1-pro",
             "gemini-2.5-flash",
+            "gemini-2.5-pro",
             "gemini-2.5-flash-lite",
         ]
 
-        exclude_keywords = ("tts", "image", "embedding", "vision", "live", "audio", "transcribe", "omni")
+        exclude_keywords = (
+            "tts", "image", "embedding", "vision", "live",
+            "audio", "transcribe", "omni", "customtools", "computer-use"
+        )
 
         best_models = []
         seen = set()
@@ -82,7 +85,7 @@ def get_best_models():
 
         if best_models:
             print(f"선택된 텍스트 전용 모델 리스트: {best_models[:5]}")
-            return best_models[:5]
+            return best_models
 
         return default_models
 
@@ -493,7 +496,7 @@ def generate_master_content(keyword, target_blog_url, scraped_data, title_guide,
                 json={
                     "contents": [{"parts": [{"text": prompt_writer}]}],
                     "generationConfig": {
-                        "maxOutputTokens": 8192,
+                        "maxOutputTokens": 16384,
                         "temperature": 0.7
                     }
                 },
@@ -511,8 +514,8 @@ def generate_master_content(keyword, target_blog_url, scraped_data, title_guide,
             finish_reason = candidate.get('finishReason', '')
             text = extract_candidate_text(candidate).replace("```html", "").replace("```", "").strip()
 
-            if finish_reason == "MAX_TOKENS" or len(text) < 1500:
-                print(f"[경고] {model_name} 응답 끊김 감지 (finishReason={finish_reason}, len={len(text)}) -> 다음 모델 재시도")
+            if (finish_reason and finish_reason != "STOP") or len(text) < 1500:
+                print(f"[경고] {model_name} 비정상 종료 감지 (finishReason={finish_reason}, len={len(text)}) -> 다음 모델 재시도")
                 time.sleep(5)
                 continue
 
@@ -571,7 +574,7 @@ JSON Keys:
                     "contents": [{"parts": [{"text": prompt_editor}]}],
                     "generationConfig": {
                         "responseMimeType": "application/json",
-                        "maxOutputTokens": 2048
+                        "maxOutputTokens": 8192
                     }
                 },
                 timeout=180
