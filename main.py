@@ -139,6 +139,8 @@ def humanize_text(text):
 
 
 def break_paragraphs(text):
+    if "<p" in text.lower():
+        return text
     sentences = text.split(". ")
     result = []
     for i, s in enumerate(sentences):
@@ -451,6 +453,10 @@ def generate_master_content(keyword, target_blog_url, scraped_data, title_guide,
 - 독자의 고민에 공감하며 자연스럽게 말을 거는 서론으로 시작하세요. (예: "저도 이거 찾느라 고생했는데 드디어 알아냈어요", "직접 써보니 의외로 이 부분이 중요하더라고요")
 - 기계적인 인사는 빼고, 독자에게 즉시 이득이 되는 정보로 시원하게 본론을 여세요.
 
+[팩트 체크 및 오류 방지 규칙 (필수)]:
+- 존재하지 않는 제도, 서류, 서비스(예: '모바일 여권' 등)를 절대로 임의로 지어내지 마라.
+- 수수료, 운영시간, 위치(층수), 인정 국가 수 등 시점에 따라 변동될 수 있는 공식 규정은 분석 데이터에서 명확히 확인된 내용만 기재하고, 확인되지 않은 수치는 추측해 채우지 마라. 변동 가능성이 있는 항목에는 방문 전 공식 홈페이지나 기관 안내에서 최신 기준을 확인하라는 안내를 자연스럽게 덧붙여라.
+
 [10개 블로그 분석 데이터]:
 {scraped_data}
 
@@ -683,8 +689,6 @@ def run_automation():
         content = insert_html_at_pos(content, top_insertion, nav_match.end())
     else:
         content = top_insertion + content
-
-    content = re.sub(r'(<h2[^>]*>)', ads_code + r'\1', content, count=1)
 
     h2_matches = list(re.finditer(r'<h2[^>]*>(.*?)</h2>', content, re.IGNORECASE | re.DOTALL))
     map_inserted = False
