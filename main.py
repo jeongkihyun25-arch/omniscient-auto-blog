@@ -742,6 +742,17 @@ def run_automation():
         mid_idx = len(h2_matches) // 2
         content = insert_html_at_pos(content, ads_code, h2_matches[mid_idx].start())
 
+    # 제휴 버튼 (마이리얼트립, 잘 보이게)
+    from urllib.parse import quote as _q
+    _aff_url = f"https://www.myrealtrip.com/offers?keyword={_q(keyword)}&mylink_id=11443807&utm_source=mktpartner"
+    content += (
+        "<div style='text-align:center;margin:36px 0 12px;'>"
+        f"<a href='{_aff_url}' target='_blank' rel='sponsored nofollow noopener' "
+        "style='display:block;max-width:480px;margin:0 auto;padding:16px 20px;background:#ff385c;color:#fff !important;"
+        "font-size:17px;font-weight:800;text-align:center;text-decoration:none !important;border-radius:999px;"
+        "box-shadow:0 4px 14px rgba(255,56,92,0.35);'>"
+        f"👉 {keyword} 마이리얼트립에서 보기</a></div>"
+    )
     today_str = datetime.now().strftime("%Y-%m-%d")
     content += (
         f"<p style='font-size:13px;color:#888;'>정보 확인일: {today_str} · 요금·운영시간·조건은 바뀔 수 있으니 "
