@@ -128,9 +128,9 @@ def humanize_text(text):
     replacements = [
         ("합니다.", "해요."),
         ("입니다.", "이죠."),
-        ("중요합니다.", "꽤 중요하더라고요."),
-        ("추천합니다.", "찐으로 추천해요!"),
-        ("좋습니다.", "확실히 편했어요.")
+        ("중요합니다.", "꽤 중요해요."),
+        ("추천합니다.", "추천해요."),
+        ("좋습니다.", "편해요.")
     ]
     for a, b in replacements:
         if random.random() < 0.3:
@@ -149,6 +149,31 @@ def break_paragraphs(text):
             chunk += "\n\n"
         result.append(chunk)
     return "".join(result)
+
+
+def clean_generated_html(content):
+    """발행 전 가벼운 품질 정리: 깨진 문자/노출 엔티티/구글 검색 링크/플레이스홀더/중복 문단 제거."""
+    content = content.replace("\ufffd", "")
+    # 노출된 숫자 HTML 엔티티(&#x1F6EB; 등)를 실제 문자로 복원
+    content = re.sub(r"&#x[0-9a-fA-F]+;|&#[0-9]+;", lambda m: html.unescape(m.group(0)), content)
+    # 구글 검색 링크는 링크만 풀고 텍스트는 남긴다 (공식 링크가 아님)
+    content = re.sub(
+        r"<a[^>]*href=['\"]https?://(?:www\.)?google\.com/search[^'\"]*['\"][^>]*>(.*?)</a>",
+        r"\1", content, flags=re.IGNORECASE | re.DOTALL)
+    content = re.sub(r"<span[^>]*>\s*\(👉클릭하면 이동\)\s*</span>", "", content)
+    # 치환되지 않은 내부링크 플레이스홀더와 반복 문구 정리
+    content = re.sub(r"\[내부링크_\d+\]", "", content)
+    content = content.replace("자세한 내용은 자세한 내용은", "자세한 내용은")
+    # 완전히 같은 문단이 반복되면 첫 번째만 남긴다
+    seen = set()
+    def _dedupe(m):
+        key = re.sub(r"<[^>]+>", "", m.group(0)).strip()
+        if len(key) > 30 and key in seen:
+            return ""
+        seen.add(key)
+        return m.group(0)
+    content = re.sub(r"<p[^>]*>.*?</p>", _dedupe, content, flags=re.IGNORECASE | re.DOTALL)
+    return content
 
 
 def get_recent_posts(service, blog_id):
@@ -285,14 +310,20 @@ def get_naver_target_data(recent_posts):
             f.write("\n".join(sorted_keys))
 
     with open(QUEUE_FILE, "r", encoding="utf-8") as f:
-        lines = [line.strip() for line in f.read().splitlines() if line.strip()]
+        lines = list(dict.fromkeys(line.strip() for line in f.read().splitlines() if line.strip()))
     if not lines:
         lines = prioritize_keywords(BASE_KEYWORDS) + PRIORITY_KEYWORDS
 
     target_query = None
     for query in lines:
-        core_word = query.split()[0]
-        if not any(core_word in title for title in recent_titles):
+        tokens = query.split()
+        def _is_dup(title):
+            if query in title:
+                return True
+            if len(tokens) >= 2:
+                return tokens[0] in title and tokens[1] in title
+            return tokens[0] in title
+        if not any(_is_dup(title) for title in recent_titles):
             target_query = query
             break
 
@@ -413,7 +444,7 @@ def generate_master_content(keyword, target_blog_url, scraped_data, title_guide,
 
     personas = [
         "가성비 헌터 블로거", "효율 극대화 출장러", "디테일 끝판왕 J형 여행가",
-        "처음 여행하는 사람 시점", "귀찮음 극혐형 인간", "현지인 빙의 여행객",
+        "처음 여행하는 사람 시점", "귀찮음 극혐형 인간", "가족 여행 준비 담당자",
         "프로 봇짐러", "사진에 미친 여행자"
     ]
     current_persona = random.choice(personas)
@@ -447,10 +478,10 @@ def generate_master_content(keyword, target_blog_url, scraped_data, title_guide,
 특정 타겟(예: 가족 여행객, 뚜벅이)이나 특정 상황(예: 수수료 폭탄 방지, 환불 꿀팁, 사기 피하기) 중 딱 **하나의 뾰족한 주제(Niche)**에만 딥다이브(Deep-dive)해서 써라.
 
 [GEO(AI 검색엔진 최적화) 및 앵무새 방지·자연스러운 톤 지침]:
-- 글 맨 앞에는 반드시 `<div class='intro'>...</div>` 박스를 두고, 독자와 AI 검색엔진이 바로 인용할 수 있도록 핵심 결론(조건, 비용, 소요시간 등 구체적 수치 포함)을 2~3문장으로 명확하게 요약하라.
-- 각 소제목(<h2>) 아래 첫 문장은 질문에 대한 직접적인 답이 되도록 명확하게 작성하고, 근거(수치, 규정, 기준)를 반드시 붙여라.
+- 글 맨 앞에는 반드시 `<div class='intro'>...</div>` 박스를 두고, 독자와 AI 검색엔진이 바로 인용할 수 있도록 핵심 결론을 2~3문장으로 명확하게 요약하라. 비용·소요시간 등 수치는 분석 데이터에서 확인된 것만 쓰고, 확인되지 않은 수치는 넣지 마라. 장소·공항·서비스 이름(엔터티)은 약칭만 쓰지 말고 정식 명칭을 함께 밝혀라.
+- 소제목(<h2>)은 독자가 실제로 검색할 법한 질문형으로 쓰는 것을 우선하고, 각 소제목 아래 첫 문장은 그 질문에 대한 직접적인 답이 되도록 명확하게 작성하라. 근거(수치, 규정, 기준)는 확인된 것만 붙이고, 본문 어딘가에 정보 출처(공식 기관명)와 확인 시점을 자연스럽게 밝혀라.
 - "결론부터 말하면", "핵심은 단 하나" 같은 고정된 문구를 매번 첫 문장에 쓰지 마세요.
-- 독자의 고민에 공감하며 자연스럽게 말을 거는 서론으로 시작하세요. (예: "저도 이거 찾느라 고생했는데 드디어 알아냈어요", "직접 써보니 의외로 이 부분이 중요하더라고요")
+- 독자의 고민에 공감하며 자연스럽게 말을 거는 서론으로 시작하세요. 단, 실제로 경험한 것처럼 꾸민 문장("직접 써보니", "제가 다녀왔는데" 등)은 절대 쓰지 마세요. 페르소나는 문체 참고용일 뿐, 가짜 경험담을 만드는 근거가 아닙니다.
 - 기계적인 인사는 빼고, 독자에게 즉시 이득이 되는 정보로 시원하게 본론을 여세요.
 
 [팩트 체크 및 오류 방지 규칙 (필수)]:
@@ -461,22 +492,23 @@ def generate_master_content(keyword, target_blog_url, scraped_data, title_guide,
 {scraped_data}
 
 [미션]: 독자가 즉시 '결정'을 하도록 유도하는, 4,000자~5,500자 분량의 초고밀도 전환형 포스팅을 작성하라. 반드시 마지막 FAQ와 결론까지 중간에 끊기지 않고 끝까지 완성하라.
-**강력한 모방 및 진화 지시:** 위 10개 블로그 데이터를 베이스로 삼되, 원본에 노출된 '특정 날짜, 타인의 실명, 개인적인 에피소드'는 100% 가공하여 네 페르소나에 맞는 **'새로운 나의 경험담'**으로 완전히 탈바꿈시켜라. 경쟁 글의 장점은 흡수하되, 남의 글을 복사한 티가 절대 나면 안 된다. 더 디테일하고 발전된 형태의 정보를 제공하라. 또한 현재 시점({now_year}년 {now_month}월)과 계절에 맞는 최신 정보와 날짜를 기준으로 작성하고, 2024년·2025년 등 과거 연도나 현재 계절과 맞지 않는 과거 월은 절대 표기하지 마라.
+**참고 데이터 활용 지시:** 위 10개 블로그 데이터에서는 사실 정보와 독자가 궁금해하는 지점만 참고하라. 타인의 개인적인 에피소드를 내 경험담처럼 바꾸거나, 실제로 겪지 않은 경험을 지어내는 것은 절대 금지다. 문장 표현을 그대로 옮기지 말고, 확인된 사실을 독자적인 구성과 표·체크리스트로 다시 정리하라. 또한 현재 시점({now_year}년 {now_month}월)과 계절에 맞는 최신 정보와 날짜를 기준으로 작성하고, 2024년·2025년 등 과거 연도나 현재 계절과 맞지 않는 과거 월은 절대 표기하지 마라.
 
 [핵심 강제 지시사항 - 순수 HTML만 반환 (JSON 포장 절대 금지)]:
 1. **HTML 포맷 및 목차(TOC) 강제 (매우 중요)**:
   - 마크다운(`##`, `**`) 절대 금지! 오직 순수 HTML 태그만 사용.
   - `<div class='intro'>...</div>` 서론 요약 박스 다음에는 반드시 `<nav><div class='toc-title'>목차</div><ul>...</ul></nav>` 형태의 목차를 작성하라.
   - 목차의 링크는 `<a href='#sec1'>` 형태로 앵커를 달고, 본문의 소제목 <h2> 태그에는 반드시 `<h2 id='sec1'>` 처럼 id를 일치시켜 클릭 시 정확히 이동하게 하라.
-2. **문맥형 최신 내부링크 (무조건 3개 자연 삽입 강제)**:
-  - 'Related:' 같은 단독 문단 절대 금지. 문장 안에 [내 블로그 다른 글 리스트] 중 3개를 골라 자연스럽게 버튼 스타일로 녹여라.
+2. **문맥형 내부링크 (관련 있는 글만 1~3개)**:
+  - 'Related:' 같은 단독 문단 절대 금지. [내 블로그 다른 글 리스트] 중 주제와 실제로 이어지는 글만 골라 문장 안에 자연스럽게 녹여라. 관련 없는 글은 억지로 넣지 마라.
   - 직접 <a>태그를 만들지 말고 반드시 `자세한 내용은 [내부링크_0]를 참고하세요.` 와 같이 기호로만 적어라.
-3. **중간 CTA (수익 전환 포인트)**: 본문 중간에 클릭을 유도하는 링크를 1개 이상 배치하라. 그리고 무조건 유효한 링크주소(구글 검색 URL 등)로 할 것 (예: 👉 지금 가장 많이 쓰는 요금제 확인하기)
-4. **무조건 접속되는 오류 없이 안전한 구글 외부 링크 (무조건 문맥에 맞는 링크 3개 강제)**:
-  - 가짜 오류 URL 방지를 위해, 모든 외부 링크는 **반드시 구글 검색 결과 URL** 또는 **구글 맵 검색 URL**로만 정확히 3개 작성하라.
-  - 예시: `<a href='https://www.google.com/search?q=관련+검색어' target='_blank' class='ext-link'>관련 최신정보 구글 검색하기 <span style='font-size:12px;'>(👉클릭하면 이동)</span></a>`
+3. **중간 CTA (수익 전환 포인트)**: 본문 중간, 독자가 예약·구매·준비를 결정하는 지점에 다음 행동을 안내하는 문장을 1개 배치하라(예: 항공권·호텔·eSIM·여행자보험·공항 이동 준비 체크). 실제 제휴 링크가 주어지지 않았으므로 링크 주소는 만들지 말고 안내 문장만 써라. 가짜 할인·최저가 단정은 금지다.
+4. **외부 링크는 공식 도메인만 (1~3개)**:
+  - 외부 링크는 정부·공항·항공사·공식 서비스 등 실제 공식 도메인 주소가 확실할 때만 작성하라(예: Visit Japan Web 공식 https://www.vjw.digital.go.jp/).
+  - 구글 검색 URL, 구글 맵 검색 URL을 외부 링크로 쓰는 것은 금지다. 공식 주소를 확신할 수 없으면 링크를 만들지 말고 기관·서비스 이름만 텍스트로 적어라.
+  - 예시: `<a href='https://www.vjw.digital.go.jp/' target='_blank' class='ext-link'>Visit Japan Web 공식 사이트</a>`
 5. **GEO용 FAQ 섹션 및 결정 버튼**:
-  - 본문 후반부에 `<h2 id='faq'>자주 묻는 질문 (FAQ)</h2>` 섹션을 만들고, 실제 검색자가 가장 많이 묻는 질문 3개와 명확한 단답형 답변을 `<h3>Q. ...</h3><p>A. ...</p>` 형태로 작성하라.
+  - 본문 후반부에 `<h2 id='faq'>자주 묻는 질문 (FAQ)</h2>` 섹션을 만들고, 실제 검색자가 가장 많이 묻는 질문 3개와 명확한 단답형 답변을 `<h3>Q. ...</h3><p>A. ...</p>` 형태로 작성하라. FAQ는 한국어만 작성하고, 영어 FAQ를 중복해서 붙이지 마라.
   - 본문 맨 마지막에 `<h2 id='conclusion'>결론: 그래서 뭐 쓰라고? 또는 주제에 맞게 다른 말투로 쓸것 (상황별 추천)</h2>` 태그를 사용해라.
 6. **표(Table)와 리스트(List) 절대 엄수 (비교 시 무조건 표 사용)**:
   - 제품 비교나 장단점 설명 시 절대 줄글로 쓰지 말고, 반드시 `<div class='table-wrapper'><table>...</table></div>` 형태의 완벽한 HTML 표로 작성하라.
@@ -486,8 +518,8 @@ def generate_master_content(keyword, target_blog_url, scraped_data, title_guide,
 
 [품질 필터 및 휴먼 톤(Human Tone) 작성 지침]:
 - 기계식 서론 금지: 검색 과정 등 군더더기 금지. 곧바로 핵심 혜택 시작.
-- 리얼리티 경험담: 친한 회원에게 썰 푸는 말투(~했어요, 솔직히 말해서 등) 사용.
-- 완벽한 정보 금지: 일부는 경험처럼 풀고, 반말 느낌이나 감탄문 1~2개 허용.
+- 담백한 설명체: 친근한 말투(~해요)는 좋지만, 실제 경험담처럼 꾸민 문장과 과장 표현은 금지.
+- 근거 없는 수치·단정 금지: 확인되지 않은 가격·시간·조건은 '공식 안내 확인 필요'로 완화하라.
 - 이유+결과 공식: 모든 문장은 "이유+결과"를 적어라.
 - 문장 길이 섞기, 말투 살짝 흔들기, 반복 패턴 깨기, 이름이나 너무 개인정보는 밝히지 말것, 모방 사이트 이름 금지.
 """
@@ -560,13 +592,13 @@ def generate_master_content(keyword, target_blog_url, scraped_data, title_guide,
 [출력 형식 가이드]: 순수 JSON 문자열만 반환하라.
 JSON Keys:
 - title: 검색 의도에 맞춘 자연스럽고 클릭하고 싶은 정보형 제목 (과거 연도 및 기계적 어그로 금지)
-- meta_desc: 150자 요약
+- meta_desc: 120~150자 요약. 과장 표현과 확인되지 않은 수치 금지, 핵심 답과 대상 독자를 포함
 - meta_keys: '{keyword}'가 포함된 쉼표 구분 키워드
 - slug: 영문 짧은 주소 (소문자, 하이픈만 사용)
 - summary: ["✈️ 짧은단어", "💰 짧은단어", "✅ 짧은단어"] (6글자 이하 3개)
 - map_location: 능동적 추론 장소명 1개
 - category: ["여행 교통 팁", "여행 쇼핑 팁", "여행 관광 팁", "여행 준비 팁", "여행 맛집 팁", "생활 정보 꿀팁"] 중 1개
-- faqs: 본문 FAQ를 기반으로 만든 배열 [{{"q": "질문1", "a": "명확한 답변1"}}, {{"q": "질문2", "a": "명확한 답변2"}}, {{"q": "질문3", "a": "명확한 답변3"}}]
+- faqs: 본문 한국어 FAQ와 내용이 일치하는 배열(영어 번역·중복 금지) [{{"q": "질문1", "a": "명확한 답변1"}}, {{"q": "질문2", "a": "명확한 답변2"}}, {{"q": "질문3", "a": "명확한 답변3"}}]
 """
 
     print("[5/6] 2단계: 편집장 AI가 제목과 메타데이터(JSON)를 생성 중입니다...")
@@ -638,7 +670,7 @@ def run_automation():
 
     if not creds:
         print("인증 정보가 없습니다.")
-        return
+        raise SystemExit(1)
 
     service = build('blogger', 'v3', credentials=creds)
     print("[1/6] Blogger 인증 완료")
@@ -652,10 +684,8 @@ def run_automation():
     data = generate_master_content(keyword, target_url, scraped_data, title_guide, context_posts, related_keyword, skeleton_title)
 
     if not data:
-        print("생성 실패. 키워드를 큐에 재등록합니다.")
-        with open(QUEUE_FILE, "a", encoding="utf-8") as f:
-            f.write("\n" + keyword)
-        return
+        print("생성 실패. 다음 실행에서 같은 키워드로 재시도합니다.")
+        raise SystemExit(1)
 
     location = (data.get('map_location') or '인천공항 제1여객터미널').strip() or '인천공항 제1여객터미널'
     map_html = create_map_embed(location)
@@ -673,6 +703,7 @@ def run_automation():
 
     content = data['content']
 
+    content = clean_generated_html(content)
     content = humanize_text(content)
     content = break_paragraphs(content)
 
@@ -711,6 +742,12 @@ def run_automation():
         mid_idx = len(h2_matches) // 2
         content = insert_html_at_pos(content, ads_code, h2_matches[mid_idx].start())
 
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    content += (
+        f"<p style='font-size:13px;color:#888;'>정보 확인일: {today_str} · 요금·운영시간·조건은 바뀔 수 있으니 "
+        "이용 전 공식 안내에서 최신 기준을 확인하세요. 이 글에는 광고가 포함될 수 있으며, 링크를 통해 예약·구매하면 "
+        "운영자에게 수수료가 지급될 수 있습니다.</p>"
+    )
     content += ads_code
 
     post_title = (data.get('title') or f"{keyword} 정리").strip()
@@ -764,24 +801,30 @@ def run_automation():
         creds.refresh(Request())
     service = build('blogger', 'v3', credentials=creds)
 
+    plain_text = re.sub(r"<[^>]+>", "", content).strip()
+    if len(plain_text) < 1500 or "\ufffd" in content or "[내부링크_" in content:
+        print(f"품질 검사 실패(len={len(plain_text)}). 발행을 중단합니다.")
+        raise SystemExit(1)
+
     try:
         slug_text = (data.get('slug') or 'auto-post').strip()
         print(f"[6/6] 최종 업로드 중... ({slug_text})")
+        # 빈 글이 공개되지 않도록 임시 글로 먼저 만들고, 본문을 채운 뒤 공개한다.
         temp_post = service.posts().insert(
             blogId=BLOG_ID,
             body={"title": slug_text, "content": "loading...", "labels": final_labels},
-            isDraft=False
+            isDraft=True
         ).execute()
         service.posts().patch(
             blogId=BLOG_ID,
             postId=temp_post['id'],
             body={"title": post_title, "content": final_html, "customMetaData": meta_desc}
         ).execute()
+        service.posts().publish(blogId=BLOG_ID, postId=temp_post['id']).execute()
         print(f"[완료] {post_title}")
     except Exception as e:
         print(f"실패: {e}")
-        with open(QUEUE_FILE, "a", encoding="utf-8") as f:
-            f.write("\n" + keyword)
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
