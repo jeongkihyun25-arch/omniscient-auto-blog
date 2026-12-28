@@ -742,31 +742,35 @@ def run_automation():
         mid_idx = len(h2_matches) // 2
         content = insert_html_at_pos(content, ads_code, h2_matches[mid_idx].start())
 
-    # 제휴 버튼 중간 위치 (결정 지점)
+    # 제휴 버튼 중간 위치 (결정 지점): 트립닷컴(호텔·항공) + 마이리얼트립(투어·티켓)
     from urllib.parse import quote as _q2
+    _trip_url = "https://www.trip.com/hotels/?Allianceid=11866842&SID=339241477&trip_sub1=&trip_sub3=D22803972"
+    _btn_style = (
+        "display:block;max-width:480px;margin:0 auto 12px;padding:16px 20px;background:#ff385c;color:#fff !important;"
+        "font-size:17px;font-weight:800;text-align:center;text-decoration:none !important;border-radius:999px;"
+        "box-shadow:0 4px 14px rgba(255,56,92,0.35);"
+    )
     _aff_mid = (
         "<div style='text-align:center;margin:32px 0;'>"
+        f"<a href='{_trip_url}' target='_blank' rel='sponsored nofollow noopener' style='{_btn_style}'>"
+        f"👉 {keyword} 호텔·항공 트립닷컴에서 보기</a>"
         f"<a href='https://www.myrealtrip.com/offers?keyword={_q2(keyword)}&mylink_id=11443807&utm_source=mktpartner' "
-        "target='_blank' rel='sponsored nofollow noopener' "
-        "style='display:block;max-width:480px;margin:0 auto;padding:16px 20px;background:#ff385c;color:#fff !important;"
-        "font-size:17px;font-weight:800;text-align:center;text-decoration:none !important;border-radius:999px;"
-        "box-shadow:0 4px 14px rgba(255,56,92,0.35);'>"
-        f"👉 {keyword} 마이리얼트립에서 보기</a></div>"
+        f"target='_blank' rel='sponsored nofollow noopener' style='{_btn_style}'>"
+        f"👉 {keyword} 투어·티켓 마이리얼트립에서 보기</a></div>"
     )
     _h2 = list(re.finditer(r'<h2[^>]*>', content, re.IGNORECASE))
     if len(_h2) >= 4:
         content = insert_html_at_pos(content, _aff_mid, _h2[len(_h2)//2].start())
 
-    # 제휴 버튼 (마이리얼트립, 잘 보이게)
+    # 제휴 버튼 맨 아래: 트립닷컴(호텔·항공) + 마이리얼트립(투어·티켓)
     from urllib.parse import quote as _q
     _aff_url = f"https://www.myrealtrip.com/offers?keyword={_q(keyword)}&mylink_id=11443807&utm_source=mktpartner"
     content += (
         "<div style='text-align:center;margin:36px 0 12px;'>"
-        f"<a href='{_aff_url}' target='_blank' rel='sponsored nofollow noopener' "
-        "style='display:block;max-width:480px;margin:0 auto;padding:16px 20px;background:#ff385c;color:#fff !important;"
-        "font-size:17px;font-weight:800;text-align:center;text-decoration:none !important;border-radius:999px;"
-        "box-shadow:0 4px 14px rgba(255,56,92,0.35);'>"
-        f"👉 {keyword} 마이리얼트립에서 보기</a></div>"
+        f"<a href='{_trip_url}' target='_blank' rel='sponsored nofollow noopener' style='{_btn_style}'>"
+        f"👉 {keyword} 호텔·항공 트립닷컴에서 보기</a>"
+        f"<a href='{_aff_url}' target='_blank' rel='sponsored nofollow noopener' style='{_btn_style}'>"
+        f"👉 {keyword} 투어·티켓 마이리얼트립에서 보기</a></div>"
     )
     today_str = datetime.now().strftime("%Y-%m-%d")
     content += (
