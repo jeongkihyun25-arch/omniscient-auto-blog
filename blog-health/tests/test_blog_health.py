@@ -283,5 +283,81 @@ class TestSpeed(unittest.TestCase):
         self.assertEqual(post["affiliate_problems"], [])
 
 
+
+class TestIncremental(unittest.TestCase):
+    def test_sitemap_entries_lastmod(self):
+        xml = """<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+        <url><loc>https://www.omniscient.kr/2026/09/a.html</loc>
+        <lastmod>2026-12-29T01:00:00Z</lastmod></url>
+        <url><loc>https://www.omniscient.kr/2026/09/b.html</loc></url></urlset>"""
+        entries = bh.parse_sitemap_entries(xml)
+        self.assertEqual(entries[0][1], "2026-12-29T01:00:00Z")
+        self.assertEqual(entries[1][1], "")
+
+    def _cached_post(self):
+        post = load("good.html", "osaka-hotel.html")
+        post["lastmod"] = "2026-12-29T01:00:00Z"
+        return {k: v for k, v in post.items() if not k.startswith("_")}
+
+    def test_reusable_only_when_lastmod_same(self):
+        cached = self._cached_post()
+        self.assertTrue(bh.reusable_post(cached, "2026-12-29T01:00:00Z"))
+        self.assertFalse(bh.reusable_post(cached, "2026-12-29T02:00:00Z"))  # 수정됨
+        self.assertFalse(bh.reusable_post(cached, ""))  # lastmod 없으면 재검사
+        self.assertFalse(bh.reusable_post(None, "2026-12-29T01:00:00Z"))
+        old = dict(cached); old.pop("body_top_tokens")
+        self.assertFalse(bh.reusable_post(old, "2026-12-29T01:00:00Z"))  # 구버전 캐시
+
+    def test_duplicates_from_cached_tokens(self):
+        good = load("good.html", "osaka-hotel.html")
+        cached = self._cached_post()
+        cached["url"] = BASE + "osaka-hotel-copy.html"
+        restored = bh.restore_cached_post(cached)
+        pairs = bh.find_duplicates([good, restored])
+        self.assertEqual(len(pairs), 1)
+        self.assertGreater(pairs[0]["similarity"], 90)
+
+    def test_link_cache_ttl(self):
+        from datetime import datetime, timedelta, timezone
+        now = datetime(2026, 12, 29, tzinfo=timezone.utc)
+        prev = {"link_cache": {
+            "https://kr.trip.com/hotels": {
+                "status": 200,
+                "checked_at": (now - timedelta(days=3)).isoformat()},
+            "https://kr.trip.com/flights": {
+                "status": 200,
+                "checked_at": (now - timedelta(days=10)).isoformat()},
+        }}
+        fresh = bh.fresh_link_cache(prev, ttl_days=7, now=now)
+        self.assertIn("https://kr.trip.com/hotels", fresh)       # 3일 전 재사용
+        self.assertNotIn("https://kr.trip.com/flights", fresh)   # 10일 전 만료
+
+    def test_patch_reused_broken_link(self):
+        cached = self._cached_post()
+        cached["link_targets"] = [BASE + "gone.html"]
+        cached["broken_internal_links"] = []
+        checker = bh.LinkChecker(delay=0, sleep=lambda x: None,
+                                 seed_cache={BASE + "gone.html": 404})
+        patched = bh.patch_reused_link_status(cached, checker)
+        self.assertEqual(patched["broken_internal_links"][0]["status"], 404)
+        self.assertEqual(patched["score"], cached["score"] - 5)
+        self.assertIn("깨진 내부링크 1개", patched["issues"])
+
+    def test_dashboard_shows_incremental_counts(self):
+        good = load("good.html", "osaka-hotel.html")
+        report = bh.build_report([good], [], newly_checked=1, reused=389)
+        self.assertEqual(report["summary"]["newly_checked_posts"], 1)
+        self.assertEqual(report["summary"]["reused_posts"], 389)
+        dash = bh.render_dashboard(report)
+        self.assertIn("이번에 새로 검사", dash)
+        self.assertIn("캐시 재사용", dash)
+
+    def test_cache_fields_no_sensitive(self):
+        cached = self._cached_post()
+        self.assertTrue(cached["content_hash"])
+        blob = json.dumps(cached, ensure_ascii=False).lower()
+        for kw in ("allianceid", "mylink_id", "11866842", "11443807"):
+            self.assertNotIn(kw, blob)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

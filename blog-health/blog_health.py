@@ -5,6 +5,7 @@ omniscient.kr sitemap.xml에서 글 URL을 모아 각 글 HTML을 검사하고
 report.json + dashboard.html 을 만든다.
 """
 import argparse
+import hashlib
 import html as html_mod
 import json
 import re
@@ -17,7 +18,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -30,6 +31,8 @@ STOPWORDS = {
     "the", "and", "for", "with", "this", "that", "from", "your", "you",
 }
 AFFILIATE_HINTS = ("trip.com", "myrealtrip", "마이리얼트립", "트립닷컴")
+CACHE_VERSION = 1
+LINK_CACHE_TTL_DAYS = 7
 DEFAULT_FEED = "https://www.omniscient.kr/feeds/posts/default?alt=json&max-results=25"
 # 정상 제휴 기준 (검증용 상수 — 리포트/대시보드에는 값을 저장하지 않음)
 _TRIP_EXPECTED = {"Allianceid": "11866842", "SID": "339241477", "trip_sub3": "D22803972"}
@@ -101,20 +104,47 @@ def parse_sitemap(xml_text):
     return urls
 
 
-def collect_post_urls(sitemap_url=DEFAULT_SITEMAP, fetcher=fetch, limit=0):
-    urls, queue, seen_maps = [], [sitemap_url], set()
+def parse_sitemap_entries(xml_text):
+    """sitemap에서 (url, lastmod) 목록 추출. lastmod 없으면 빈 문자열."""
+    entries = []
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return [(u, "") for u in parse_sitemap(xml_text)]
+    for url_el in root.iter():
+        if url_el.tag.rsplit("}", 1)[-1] not in ("url", "sitemap"):
+            continue
+        loc = lastmod = ""
+        for child in url_el:
+            tag = child.tag.rsplit("}", 1)[-1]
+            if tag == "loc" and child.text:
+                loc = child.text.strip()
+            elif tag == "lastmod" and child.text:
+                lastmod = child.text.strip()
+        if loc:
+            entries.append((loc, lastmod))
+    return entries or [(u, "") for u in parse_sitemap(xml_text)]
+
+
+def collect_post_entries(sitemap_url=DEFAULT_SITEMAP, fetcher=fetch, limit=0):
+    entries, seen, queue, seen_maps = [], set(), [sitemap_url], set()
     while queue:
         sm = queue.pop(0)
         if sm in seen_maps:
             continue
         seen_maps.add(sm)
-        for u in parse_sitemap(fetcher(sm)):
+        for u, lastmod in parse_sitemap_entries(fetcher(sm)):
             if u.endswith(".xml"):
                 queue.append(u)
             elif re.search(r"/\d{4}/\d{2}/.+\.html$", u) or u.rstrip("/") != "https://" + SITE_HOST:
-                if u not in urls:
-                    urls.append(u)
-    return urls[:limit] if limit else urls
+                if u not in seen:
+                    seen.add(u)
+                    entries.append({"url": u, "lastmod": lastmod})
+    return entries[:limit] if limit else entries
+
+
+def collect_post_urls(sitemap_url=DEFAULT_SITEMAP, fetcher=fetch, limit=0):
+    return [e["url"] for e in collect_post_entries(sitemap_url, fetcher, limit)]
 
 
 # ---------- 링크 상태 ----------
@@ -126,8 +156,9 @@ class LinkChecker:
     """
 
     def __init__(self, timeout=5, delay=0.2, max_retries=3, sleep=time.sleep,
-                 opener=None, max_workers=5):
-        self.cache, self.timeout = {}, timeout
+                 opener=None, max_workers=5, seed_cache=None):
+        # seed_cache: {cache_key: status} — 이전 실행에서 재사용(TTL 내)
+        self.cache, self.timeout = dict(seed_cache or {}), timeout
         self.delay, self.max_retries, self.sleep = delay, max_retries, sleep
         self.opener = opener or urllib.request.urlopen
         self.max_workers = max(1, min(max_workers, 5))
@@ -326,11 +357,12 @@ def analyze_html(html_text, url, link_checker=None, check_links=True,
             clean = absu.split("#")[0]
             if clean.rstrip("/") != url.rstrip("/") and clean not in internal:
                 internal.append(clean)
-    broken, unchecked_links = [], []
+    broken, unchecked_links, checked_internal = [], [], []
     if check_links and link_checker:
         for link in internal:
             if known_urls and link.rstrip("/") in known_urls:
                 continue  # 사이트맵에 있는 글 = 존재 확인됨, 요청 생략
+            checked_internal.append(link)
             st = link_checker(link)
             if st is None:
                 unchecked_links.append(link)  # 429 미조회 — 감점 없음
@@ -417,8 +449,16 @@ def analyze_html(html_text, url, link_checker=None, check_links=True,
     if char_count < 1500:
         score -= 5; issues.append(f"본문 짧음 ({char_count}자)")
 
+    body_top = [w for w, _ in Counter(tokenize(text)).most_common(80)]
+    link_targets = sorted({_sanitize_link(l) for l in external
+                           if check_affiliate_link(l) is not None}
+                          | set(checked_internal))
     return {
         "url": url, "title": title or url, "score": max(0, score),
+        "cache_version": CACHE_VERSION,
+        "content_hash": hashlib.sha256(html_text.encode("utf-8")).hexdigest(),
+        "title_tokens": tokenize(title), "body_top_tokens": body_top,
+        "link_targets": link_targets,
         "issues": issues, "char_count": char_count,
         "meta_description_length": len(desc),
         "images": len(imgs), "alt_missing": alt_missing,
@@ -445,12 +485,16 @@ def jaccard(a, b):
 
 def find_duplicates(posts, threshold=0.30):
     pairs = []
-    for i in range(len(posts)):
-        for j in range(i + 1, len(posts)):
-            a, b = posts[i], posts[j]
-            t = jaccard(a["_tokens"], b["_tokens"])
-            body_a = [w for w, _ in Counter(a["_body_tokens"]).most_common(80)]
-            body_b = [w for w, _ in Counter(b["_body_tokens"]).most_common(80)]
+    prepared = []
+    for p in posts:  # 본문 상위 토큰은 글마다 1회만 계산 (기존: 쌍마다 재계산)
+        body = p.get("body_top_tokens") or \
+            [w for w, _ in Counter(p.get("_body_tokens", [])).most_common(80)]
+        prepared.append((p, p.get("title_tokens") or p.get("_tokens", []), body))
+    for i in range(len(prepared)):
+        for j in range(i + 1, len(prepared)):
+            a, a_tok, body_a = prepared[i]
+            b, b_tok, body_b = prepared[j]
+            t = jaccard(a_tok, b_tok)
             bd = jaccard(body_a, body_b)
             sim = 0.6 * t + 0.4 * bd
             if sim >= threshold:
@@ -504,7 +548,8 @@ def new_post_checklist(post):
     }
 
 
-def build_report(posts, duplicates, recent=None, recent_count=5):
+def build_report(posts, duplicates, recent=None, recent_count=5,
+                 newly_checked=None, reused=None, link_cache=None):
     ordered = sorted(posts, key=lambda x: (x["score"] is None, x["score"] or 0))
     clean = [{k: v for k, v in p.items() if not k.startswith("_")} for p in ordered]
     scored = [p["score"] for p in clean if p["score"] is not None]
@@ -541,7 +586,10 @@ def build_report(posts, duplicates, recent=None, recent_count=5):
             "duplicate_pairs": len(duplicates),
             "affiliate_problems": len(affiliate_problems),
             "expiry_posts": len(expiry_posts),
+            "newly_checked_posts": newly_checked if newly_checked is not None else len(clean),
+            "reused_posts": reused or 0,
         },
+        "link_cache": link_cache or {},
         "posts": clean, "duplicates": duplicates,
         "affiliate_problems": affiliate_problems,
         "expiry_posts": expiry_posts,
@@ -616,6 +664,8 @@ ul{{background:#fff;border-radius:10px;padding:12px 12px 12px 32px}} li{{margin:
 <div class="card"><b>{s.get("unchecked_posts", 0)}</b><span>미조회 글</span></div>
 <div class="card"><b>{s.get("affiliate_problems", 0)}</b><span>제휴 링크 문제</span></div>
 <div class="card"><b>{s.get("expiry_posts", 0)}</b><span>구연도·만료 글</span></div>
+<div class="card"><b>{s.get("newly_checked_posts", s["posts"])}</b><span>이번에 새로 검사</span></div>
+<div class="card"><b>{s.get("reused_posts", 0)}</b><span>캐시 재사용</span></div>
 </div>
 <h2>새 글 체크리스트 (최근 글)</h2>
 <ul>{''.join(chk) or '<li>최근 글 없음</li>'}</ul>
@@ -666,6 +716,108 @@ def _elapsed(start):
 
 
 
+# ---------- 증분 캐시 ----------
+def load_previous_report(out_dir):
+    """이전 report.json 로드. 없거나 깨졌으면 None (전체 검사)."""
+    try:
+        data = json.loads((Path(out_dir) / "report.json").read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) and data.get("posts") else None
+    except Exception:
+        return None
+
+
+def reusable_post(prev_post, lastmod):
+    """이전 결과를 재사용해도 되는지. lastmod 동일 + 캐시 필드 완비 + 검사완료만."""
+    return bool(prev_post and lastmod
+                and prev_post.get("lastmod") == lastmod
+                and prev_post.get("cache_version") == CACHE_VERSION
+                and prev_post.get("score") is not None
+                and prev_post.get("body_top_tokens") is not None
+                and prev_post.get("link_targets") is not None)
+
+
+def _parse_dt(value):
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+
+
+def fresh_link_cache(prev_report, ttl_days=LINK_CACHE_TTL_DAYS, now=None):
+    """TTL 내 링크 상태만 {key: status}로 반환. 만료분은 재확인 대상."""
+    now = now or datetime.now(timezone.utc)
+    fresh = {}
+    for key, entry in ((prev_report or {}).get("link_cache") or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        checked = _parse_dt(entry.get("checked_at"))
+        if checked and now - checked <= timedelta(days=ttl_days):
+            fresh[key] = entry.get("status")
+    return fresh
+
+
+def export_link_cache(checker, prev_report=None, ttl_days=LINK_CACHE_TTL_DAYS, now=None):
+    """이번 실행 링크 캐시 + TTL 내 이전 캐시를 checked_at과 함께 저장."""
+    now = now or datetime.now(timezone.utc)
+    out = {}
+    for key, entry in ((prev_report or {}).get("link_cache") or {}).items():
+        if isinstance(entry, dict):
+            checked = _parse_dt(entry.get("checked_at"))
+            if checked and now - checked <= timedelta(days=ttl_days):
+                out[key] = entry
+    for key, status in checker.cache.items():
+        if key not in out:  # 이번에 새로 확인한 것만 시각 갱신
+            out[key] = {"status": status, "checked_at": now.isoformat(timespec="seconds")}
+    return out
+
+
+def patch_reused_link_status(post, checker):
+    """재사용 글의 링크가 재확인됐으면 깨진 링크·점수를 갱신."""
+    targets = post.get("link_targets") or []
+    if not targets:
+        return post
+    host = urllib.parse.urlparse(post["url"]).netloc or SITE_HOST
+    old_broken = post.get("broken_internal_links") or []
+    new_broken, unchecked = [], []
+    affiliate_broken = []
+    for link in targets:
+        st = checker.cache.get(LinkChecker._cache_key(link))
+        if urllib.parse.urlparse(link).netloc == host:
+            if st is None:
+                unchecked.append(link)
+            elif st == 0 or st >= 400:
+                new_broken.append({"url": link, "status": st})
+        elif st is not None and (st == 0 or st >= 400):
+            affiliate_broken.append(
+                {"link": link, "reason": f"깨진 제휴 링크 (HTTP {st})"})
+    if new_broken == old_broken and not affiliate_broken:
+        return post
+    post = dict(post)
+    old_penalty = min(20, 5 * len(old_broken))
+    new_penalty = min(20, 5 * len(new_broken))
+    if post.get("score") is not None:
+        post["score"] = max(0, min(100, post["score"] + old_penalty - new_penalty))
+    issues = [i for i in post.get("issues", []) if not i.startswith("깨진 내부링크")]
+    if new_broken:
+        issues.insert(0, f"깨진 내부링크 {len(new_broken)}개")
+    post["issues"] = issues
+    post["broken_internal_links"] = new_broken
+    post["unchecked_internal_links"] = unchecked
+    probs = [x for x in post.get("affiliate_problems", [])
+             if not x["reason"].startswith("깨진 제휴 링크")]
+    post["affiliate_problems"] = probs + affiliate_broken
+    return post
+
+
+def restore_cached_post(prev_post):
+    """이전 글 결과를 중복 탐지용 토큰까지 복원해 반환."""
+    post = dict(prev_post)
+    post["_tokens"] = post.get("title_tokens") or tokenize(post.get("title", ""))
+    post["_body_tokens"] = post.get("body_top_tokens") or []
+    return post
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="블로그 건강검진 + 중복글 탐지기")
     ap.add_argument("--sitemap", default=DEFAULT_SITEMAP)
@@ -680,17 +832,34 @@ def main(argv=None):
     ap.add_argument("--feed", default=DEFAULT_FEED,
                     help="최근 글 확인용 공개 피드 JSON (빈 값이면 사용 안 함)")
     ap.add_argument("--recent", type=int, default=5, help="새 글 체크리스트 글 수")
+    ap.add_argument("--full", action="store_true",
+                    help="캐시 무시하고 전체 글 다시 검사")
+    ap.add_argument("--link-cache-ttl-days", type=int, default=LINK_CACHE_TTL_DAYS,
+                    help="링크 상태 캐시 재사용 기간(일, 기본 7)")
     ap.add_argument("--check-external-links", action="store_true",
                     help="일반 외부 링크도 상태 확인 (기본: 제휴·내부만, 나머지는 패턴 검사만)")
     args = ap.parse_args(argv)
 
     start = time.monotonic()
-    urls = collect_post_urls(args.sitemap, limit=args.limit)
+    entries = collect_post_entries(args.sitemap, limit=args.limit)
+    urls = [e["url"] for e in entries]
     known_urls = {u.rstrip("/") for u in urls}
-    checker = LinkChecker(delay=args.link_delay)
-    pages = []  # (url, html 또는 None)
-    unchecked = {}
-    for i, url in enumerate(urls, 1):
+    prev = None if args.full else load_previous_report(args.out)
+    prev_by_url = {p["url"].rstrip("/"): p for p in (prev or {}).get("posts", [])}
+    checker = LinkChecker(delay=args.link_delay,
+                          seed_cache=fresh_link_cache(prev, args.link_cache_ttl_days))
+    to_fetch, reused_posts = [], []
+    for e in entries:
+        prev_post = prev_by_url.get(e["url"].rstrip("/"))
+        if reusable_post(prev_post, e["lastmod"]):
+            reused_posts.append(restore_cached_post(prev_post))
+        else:
+            to_fetch.append(e)
+    print(f"[증분] 전체 {len(entries)}편 · 새로 검사 {len(to_fetch)}편 · "
+          f"캐시 재사용 {len(reused_posts)}편", flush=True)
+    pages, unchecked = [], {}
+    for i, e in enumerate(to_fetch, 1):
+        url = e["url"]
         if i > 1 and args.delay > 0:
             time.sleep(args.delay)
         try:
@@ -700,28 +869,40 @@ def main(argv=None):
             unchecked[url] = reason; pages.append((url, None))
         except Exception as ex:
             unchecked[url] = str(ex)[:80]; pages.append((url, None))
-        if i % 25 == 0 or i == len(urls):
-            print(f"[수집 {i}/{len(urls)} · 경과 {_elapsed(start)}]", flush=True)
+        if i % 25 == 0 or i == len(to_fetch):
+            print(f"[수집 {i}/{len(to_fetch)} · 경과 {_elapsed(start)}]", flush=True)
     if not args.no_link_check:
         targets = collect_link_targets(pages, known_urls, args.check_external_links)
+        # 재사용 글 중 링크 캐시가 만료된 것만 재확인
+        for post in reused_posts:
+            for link in post.get("link_targets") or []:
+                if LinkChecker._cache_key(link) not in checker.cache:
+                    targets.append(link)
         print(f"[링크 확인 {len(set(targets))}개 · 경과 {_elapsed(start)}]", flush=True)
         checker.check_many(targets)
-    posts = []
+    lastmod_by_url = {e["url"]: e["lastmod"] for e in entries}
+    posts = [patch_reused_link_status(p, checker) if not args.no_link_check else p
+             for p in reused_posts]
     for i, (url, page) in enumerate(pages, 1):
         if page is None:
-            print(f"[{i}/{len(urls)} · {_elapsed(start)}] 미조회 {url}: {unchecked[url]}",
+            print(f"[{i}/{len(to_fetch)} · {_elapsed(start)}] 미조회 {url}: {unchecked[url]}",
                   file=sys.stderr)
-            posts.append(unchecked_post(url, unchecked[url]))
-            continue
-        posts.append(analyze_html(page, url, checker,
-                                  check_links=not args.no_link_check,
-                                  check_external=args.check_external_links,
-                                  known_urls=known_urls))
-        if i % 25 == 0 or i == len(urls):
-            print(f"[분석 {i}/{len(urls)} · 경과 {_elapsed(start)}]", flush=True)
+            post = unchecked_post(url, unchecked[url])
+        else:
+            post = analyze_html(page, url, checker,
+                                check_links=not args.no_link_check,
+                                check_external=args.check_external_links,
+                                known_urls=known_urls)
+        post["lastmod"] = lastmod_by_url.get(url, "")
+        posts.append(post)
+        if i % 25 == 0 or i == len(pages):
+            print(f"[분석 {i}/{len(pages)} · 경과 {_elapsed(start)}]", flush=True)
     recent = collect_recent_from_feed(args.feed, limit=args.recent) if args.feed else []
     report = build_report(posts, find_duplicates(posts, args.threshold),
-                          recent=recent, recent_count=args.recent)
+                          recent=recent, recent_count=args.recent,
+                          newly_checked=len(to_fetch), reused=len(reused_posts),
+                          link_cache=export_link_cache(
+                              checker, prev, args.link_cache_ttl_days))
     write_outputs(report, args.out)
     print(json.dumps(report["summary"], ensure_ascii=False))
     return 0
