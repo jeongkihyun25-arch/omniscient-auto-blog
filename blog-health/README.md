@@ -38,3 +38,8 @@ python3 tests/test_blog_health.py      # 샘플 픽스처 테스트
 Actions 탭에서 수동 실행도 됩니다. 결과가 바뀌면 `report.json`·`dashboard.html`만
 자동 커밋하고, 아티팩트로도 올라갑니다.
 GitHub Pages를 켜면 `blog-health/dashboard.html` 주소로 폰에서 바로 볼 수 있습니다.
+
+> 참고: Muse GitHub 앱에 workflows 권한이 없어 워크플로 파일은
+> `blog-health-workflow.yml` 템플릿으로 올라가 있습니다.
+> GitHub 웹에서 이 파일을 `.github/workflows/blog-health.yml` 경로로
+> 옮기면(파일 열기 → 연필 → 파일명 수정) 매일 자동 실행이 켜집니다.
