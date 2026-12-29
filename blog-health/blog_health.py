@@ -9,6 +9,7 @@ import html as html_mod
 import json
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -30,10 +31,49 @@ AFFILIATE_HINTS = ("trip.com", "myrealtrip", "마이리얼트립", "트립닷컴
 
 
 # ---------- 수집 ----------
+def _retry_after_seconds(headers, default):
+    """Retry-After 헤더(초 또는 HTTP 날짜)를 초로 변환. 없으면 default."""
+    if not headers:
+        return default
+    val = headers.get("Retry-After") if hasattr(headers, "get") else None
+    if not val:
+        return default
+    val = str(val).strip()
+    if val.isdigit():
+        return min(int(val), 120)
+    try:
+        from email.utils import parsedate_to_datetime
+        dt = parsedate_to_datetime(val)
+        if dt is not None:
+            if dt.tzinfo is None:
+                from datetime import timezone as _tz
+                dt = dt.replace(tzinfo=_tz.utc)
+            return max(0, min(int((dt - datetime.now(timezone.utc)).total_seconds()), 120))
+    except Exception:
+        pass
+    return default
+
+
+def fetch_with_retry(url, timeout=20, max_retries=3, sleep=time.sleep, opener=None):
+    """429 응답 시 Retry-After를 존중해 지수 백오프로 최대 max_retries회 재시도."""
+    opener = opener or urllib.request.urlopen
+    attempt = 0
+    while True:
+        req = urllib.request.Request(url, headers=UA)
+        try:
+            with opener(req, timeout=timeout) as r:
+                return r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            if e.code != 429 or attempt >= max_retries:
+                raise
+            backoff = 2 ** (attempt + 1)  # 2, 4, 8초
+            wait = max(backoff, _retry_after_seconds(e.headers, backoff))
+            sleep(wait)
+            attempt += 1
+
+
 def fetch(url, timeout=20):
-    req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read().decode("utf-8", "replace")
+    return fetch_with_retry(url, timeout=timeout)
 
 
 def parse_sitemap(xml_text):
@@ -67,25 +107,50 @@ def collect_post_urls(sitemap_url=DEFAULT_SITEMAP, fetcher=fetch, limit=0):
 
 # ---------- 링크 상태 ----------
 class LinkChecker:
-    def __init__(self, timeout=10):
+    """링크 상태 확인. 요청 사이 딜레이 + 429 시 백오프 재시도.
+
+    429가 끝까지 풀리지 않으면 None(미조회)을 반환해 깨진 링크로 오판하지 않는다.
+    """
+
+    def __init__(self, timeout=10, delay=0.2, max_retries=3, sleep=time.sleep, opener=None):
         self.cache, self.timeout = {}, timeout
+        self.delay, self.max_retries, self.sleep = delay, max_retries, sleep
+        self.opener = opener or urllib.request.urlopen
+        self._requested = False
+
+    def _request_once(self, url, method):
+        req = urllib.request.Request(url, headers=UA, method=method)
+        with self.opener(req, timeout=self.timeout) as r:
+            return r.status
 
     def __call__(self, url):
         if url in self.cache:
             return self.cache[url]
+        if self._requested and self.delay > 0:
+            self.sleep(self.delay)
+        self._requested = True
         status = None
         for method in ("HEAD", "GET"):
-            try:
-                req = urllib.request.Request(url, headers=UA, method=method)
-                with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                    status = r.status
-                break
-            except urllib.error.HTTPError as e:
-                status = e.code
-                if method == "GET" or e.code not in (403, 405, 501):
+            attempt = 0
+            while True:
+                try:
+                    status = self._request_once(url, method)
                     break
-            except Exception:
-                status = 0
+                except urllib.error.HTTPError as e:
+                    if e.code == 429:
+                        if attempt >= self.max_retries:
+                            status = None  # 미조회 (깨진 링크 아님)
+                            break
+                        backoff = 2 ** (attempt + 1)
+                        self.sleep(max(backoff, _retry_after_seconds(e.headers, backoff)))
+                        attempt += 1
+                        continue
+                    status = e.code
+                    break
+                except Exception:
+                    status = 0
+                    break
+            if status is None or method == "GET" or status not in (403, 405, 501):
                 break
         self.cache[url] = status
         return status
@@ -158,11 +223,13 @@ def analyze_html(html_text, url, link_checker=None, check_links=True):
             clean = absu.split("#")[0]
             if clean.rstrip("/") != url.rstrip("/") and clean not in internal:
                 internal.append(clean)
-    broken = []
+    broken, unchecked_links = [], []
     if check_links and link_checker:
         for link in internal:
             st = link_checker(link)
-            if st == 0 or (st and st >= 400):
+            if st is None:
+                unchecked_links.append(link)  # 429 미조회 — 감점 없음
+            elif st == 0 or st >= 400:
                 broken.append({"url": link, "status": st})
     text = extract_text(html_text)
     char_count = len(re.sub(r"\s+", "", text))
@@ -200,6 +267,7 @@ def analyze_html(html_text, url, link_checker=None, check_links=True):
         "adsense": adsense, "affiliate_links": affiliate,
         "base64_svg": base64_svg, "old_years": old_years,
         "internal_links": len(internal), "broken_internal_links": broken,
+        "unchecked_internal_links": unchecked_links, "status": "검사완료",
         "_tokens": tokenize(title), "_body_tokens": tokenize(text),
     }
 
@@ -235,15 +303,29 @@ def find_duplicates(posts, threshold=0.30):
 
 
 # ---------- 출력 ----------
+def unchecked_post(url, reason="429 응답으로 미조회"):
+    """조회 실패 글 자리표시자. 점수 없음(None), 평균에서 제외."""
+    return {
+        "url": url, "title": url, "score": None, "status": "미조회",
+        "issues": [f"미조회: {reason}"], "char_count": 0,
+        "meta_description_length": 0, "images": 0, "alt_missing": 0,
+        "adsense": 0, "affiliate_links": 0, "base64_svg": False,
+        "old_years": [], "internal_links": 0, "broken_internal_links": [],
+        "unchecked_internal_links": [], "_tokens": [], "_body_tokens": [],
+    }
+
+
 def build_report(posts, duplicates):
-    clean = [{k: v for k, v in p.items() if not k.startswith("_")}
-             for p in sorted(posts, key=lambda x: x["score"])]
-    avg = round(sum(p["score"] for p in clean) / len(clean), 1) if clean else 0
+    ordered = sorted(posts, key=lambda x: (x["score"] is None, x["score"] or 0))
+    clean = [{k: v for k, v in p.items() if not k.startswith("_")} for p in ordered]
+    scored = [p["score"] for p in clean if p["score"] is not None]
+    avg = round(sum(scored) / len(scored), 1) if scored else 0
     return {
         "generated_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
         "site": "https://" + SITE_HOST,
         "summary": {
             "posts": len(clean), "average_score": avg,
+            "unchecked_posts": sum(1 for p in clean if p["score"] is None),
             "posts_with_issues": sum(1 for p in clean if p["issues"]),
             "broken_links": sum(len(p["broken_internal_links"]) for p in clean),
             "duplicate_pairs": len(duplicates),
@@ -257,10 +339,11 @@ def render_dashboard(report):
     s = report["summary"]
     rows = []
     for p in report["posts"]:
-        color = "#c0392b" if p["score"] < 60 else "#e67e22" if p["score"] < 85 else "#27ae60"
+        color = "#999" if p["score"] is None else "#c0392b" if p["score"] < 60 else "#e67e22" if p["score"] < 85 else "#27ae60"
+        score_label = "미조회" if p["score"] is None else p["score"]
         issues = "<br>".join("· " + e(i) for i in p["issues"]) or "문제 없음"
         rows.append(
-            f'<tr><td class="score" style="color:{color}">{p["score"]}</td>'
+            f'<tr><td class="score" style="color:{color}">{score_label}</td>'
             f'<td><a href="{e(p["url"])}">{e(p["title"])}</a>'
             f'<div class="meta">글자수 {p["char_count"]} · 설명 {p["meta_description_length"]}자 · '
             f'이미지 {p["images"]}(alt누락 {p["alt_missing"]}) · AdSense {p["adsense"]} · '
@@ -300,6 +383,7 @@ ul{{background:#fff;border-radius:10px;padding:12px 12px 12px 32px}} li{{margin:
 <div class="card"><b>{s["posts_with_issues"]}</b><span>문제 있는 글</span></div>
 <div class="card"><b>{s["broken_links"]}</b><span>깨진 내부링크</span></div>
 <div class="card"><b>{s["duplicate_pairs"]}</b><span>중복 의심 쌍</span></div>
+<div class="card"><b>{s.get("unchecked_posts", 0)}</b><span>미조회 글</span></div>
 </div>
 <h2>글별 점수 (낮은 순 — 먼저 고칠 글)</h2>
 <table>{''.join(rows) or '<tr><td>글 없음</td></tr>'}</table>
@@ -324,16 +408,28 @@ def main(argv=None):
     ap.add_argument("--limit", type=int, default=0, help="검사 글 수 제한(0=전체)")
     ap.add_argument("--no-link-check", action="store_true", help="깨진 링크 검사 생략")
     ap.add_argument("--threshold", type=float, default=0.30, help="중복 유사도 기준(0~1)")
+    ap.add_argument("--delay", type=float, default=0.7,
+                    help="글 요청 사이 딜레이 초 (429 방지, 기본 0.7)")
+    ap.add_argument("--link-delay", type=float, default=0.2,
+                    help="링크 상태 확인 요청 사이 딜레이 초 (기본 0.2)")
     args = ap.parse_args(argv)
 
     urls = collect_post_urls(args.sitemap, limit=args.limit)
-    checker = LinkChecker()
+    checker = LinkChecker(delay=args.link_delay)
     posts = []
     for i, url in enumerate(urls, 1):
+        if i > 1 and args.delay > 0:
+            time.sleep(args.delay)
         try:
             page = fetch(url)
+        except urllib.error.HTTPError as ex:
+            reason = "429 응답 (재시도 후에도 제한)" if ex.code == 429 else f"HTTP {ex.code}"
+            print(f"[{i}/{len(urls)}] 미조회 {url}: {reason}", file=sys.stderr)
+            posts.append(unchecked_post(url, reason))
+            continue
         except Exception as ex:
-            print(f"[{i}/{len(urls)}] 실패 {url}: {ex}", file=sys.stderr)
+            print(f"[{i}/{len(urls)}] 미조회 {url}: {ex}", file=sys.stderr)
+            posts.append(unchecked_post(url, str(ex)[:80]))
             continue
         posts.append(analyze_html(page, url, checker, check_links=not args.no_link_check))
         print(f"[{i}/{len(urls)}] {posts[-1]['score']}점 {url}")
