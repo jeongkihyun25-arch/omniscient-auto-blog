@@ -4,6 +4,7 @@ import json
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -67,6 +68,162 @@ class TestBlogHealth(unittest.TestCase):
         self.assertEqual(data["posts"][0]["score"], min(p["score"] for p in posts))
         self.assertIn("건강검진", dash)
         self.assertIn("중복 의심", dash)
+
+
+class _Resp:
+    def __init__(self, body=b"<html>ok</html>", status=200):
+        self._body, self.status = body, status
+    def read(self):
+        return self._body
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        return False
+
+
+def _http429(retry_after=None):
+    headers = {"Retry-After": str(retry_after)} if retry_after else {}
+    return urllib.error.HTTPError("https://x", 429, "Too Many", headers, None)
+
+
+class TestRateLimit(unittest.TestCase):
+    def test_fetch_retries_on_429_with_retry_after(self):
+        calls, sleeps = [], []
+        def opener(req, timeout=None):
+            calls.append(1)
+            if len(calls) < 3:
+                raise _http429(retry_after=5)
+            return _Resp()
+        out = bh.fetch_with_retry("https://x", sleep=sleeps.append, opener=opener)
+        self.assertIn("ok", out)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(sleeps, [5, 5])  # Retry-After 존중 (백오프 2,4보다 큼)
+
+    def test_fetch_gives_up_after_3_retries(self):
+        calls, sleeps = [], []
+        def opener(req, timeout=None):
+            calls.append(1)
+            raise _http429()
+        with self.assertRaises(urllib.error.HTTPError):
+            bh.fetch_with_retry("https://x", sleep=sleeps.append, opener=opener)
+        self.assertEqual(len(calls), 4)  # 최초 + 재시도 3회
+        self.assertEqual(sleeps, [2, 4, 8])  # 지수 백오프
+
+    def test_link_checker_delay_and_429_unchecked(self):
+        sleeps = []
+        def opener(req, timeout=None):
+            raise _http429()
+        checker = bh.LinkChecker(delay=0.2, sleep=sleeps.append, opener=opener)
+        self.assertIsNone(checker("https://www.omniscient.kr/a.html"))  # 미조회, 깨진 링크 아님
+        self.assertEqual(sleeps, [2, 4, 8])
+        sleeps.clear()
+        checker2 = bh.LinkChecker(delay=0.2, sleep=sleeps.append,
+                                  opener=lambda req, timeout=None: _Resp(status=200))
+        checker2("https://www.omniscient.kr/a.html")
+        checker2("https://www.omniscient.kr/b.html")
+        self.assertEqual(sleeps, [0.2])  # 두 번째 요청 전에만 딜레이
+
+    def test_unchecked_post_in_report(self):
+        good = load("good.html", "osaka-hotel.html")
+        un = bh.unchecked_post(BASE + "x.html")
+        report = bh.build_report([un, good], [])
+        self.assertEqual(report["summary"]["unchecked_posts"], 1)
+        self.assertEqual(report["summary"]["average_score"], good["score"])
+        self.assertIsNone(report["posts"][-1]["score"])  # 미조회는 맨 뒤
+        self.assertIn("미조회", bh.render_dashboard(report))
+
+    def test_no_sensitive_fields_in_report(self):
+        good = load("good.html", "osaka-hotel.html")
+        blob = json.dumps(bh.build_report([good], []), ensure_ascii=False).lower()
+        for kw in ("ca-pub-", "allianceid", "mylink_id", "sid=", "계좌", "수익"):
+            self.assertNotIn(kw, blob)
+
+GOOD_TRIP = ("https://kr.trip.com/hotels/osaka?Allianceid=11866842"
+             "&SID=339241477&trip_sub1=&trip_sub3=D22803972")
+GOOD_MRT = ("https://www.myrealtrip.com/search?q=osaka"
+            "&mylink_id=11443807&utm_source=mktpartner")
+
+
+class TestAffiliateWatch(unittest.TestCase):
+    def test_good_links_pass(self):
+        self.assertEqual(bh.check_affiliate_link(GOOD_TRIP), [])
+        self.assertEqual(bh.check_affiliate_link(GOOD_MRT), [])
+        self.assertIsNone(bh.check_affiliate_link("https://example.com/x"))
+
+    def test_bad_links_flagged(self):
+        cases = [
+            ("https://www.trip.com/", "영문"),
+            ("https://kr.trip.com/", "홈 링크"),
+            ("https://kr.trip.com/hotels/osaka", "파라미터"),
+            ("https://www.myrealtrip.com/offers?keyword=osaka", "/offers"),
+            ("https://www.myrealtrip.com/search?q=osaka", "파라미터"),
+        ]
+        for url, kw in cases:
+            self.assertTrue(any(kw in r for r in bh.check_affiliate_link(url)), url)
+
+    def test_problems_in_report_without_ids(self):
+        html = f"""<html><head><title>2025년 오사카 축제</title></head><body>
+        <h1>2025년 오사카 축제</h1><p>2025년 축제 할인 신청 마감 안내입니다.</p>
+        <a href="https://www.trip.com/">트립</a>
+        <a href="{GOOD_MRT}">마이리얼</a>
+        <a href="https://partner.example.com/gone">깨진 제휴</a>
+        </body></html>"""
+        post = bh.analyze_html(html, BASE + "fest.html",
+                               lambda u: 404 if "gone" in u else 200)
+        reasons = " ".join(p["reason"] for p in post["affiliate_problems"])
+        self.assertIn("영문", reasons)
+        self.assertIn("깨진 외부 링크", reasons)
+        self.assertTrue(post["has_myrealtrip_search"])
+        self.assertFalse(post["has_kr_trip_direct"])
+        report = bh.build_report([post], [])
+        blob = json.dumps(report, ensure_ascii=False).lower()
+        for kw in ("allianceid", "mylink_id", "sid=", "11866842", "11443807"):
+            self.assertNotIn(kw, blob)
+        self.assertGreaterEqual(report["summary"]["affiliate_problems"], 2)
+        self.assertIn("돈 새는 제휴 링크", bh.render_dashboard(report))
+
+
+class TestExpiryAndChecklist(unittest.TestCase):
+    def test_expiry_priority_order(self):
+        def mk(title, body, slug):
+            return bh.analyze_html(
+                f"<html><body><h1>{title}</h1><p>{body}</p></body></html>",
+                BASE + slug, fake_checker)
+        p1 = mk("2024년 가이드", "본문", "a.html")
+        p2 = mk("가이드", "2025년 기준 정보입니다", "b.html")
+        p3 = mk("가이드2", "축제 할인 신청 마감", "c.html")
+        report = bh.build_report([p3, p2, p1], [])
+        self.assertEqual([x["priority"] for x in report["expiry_posts"]], [1, 2, 3])
+
+    def test_new_post_checklist(self):
+        desc = "가" * 130
+        html = f"""<html><head><meta name="description" content="{desc}"></head><body>
+        <h1>새 글</h1><p>{'본문 내용입니다. ' * 200}</p>
+        <ins class="adsbygoogle"></ins><ins class="adsbygoogle"></ins>
+        <ins class="adsbygoogle"></ins>
+        <a href="{GOOD_TRIP}">트립</a><a href="{GOOD_MRT}">마이리얼</a>
+        <a href="{BASE}a.html">내부1</a><a href="{BASE}b.html">내부2</a>
+        <a href="{BASE}c.html">내부3</a>
+        <img src="x.jpg" alt="사진"></body></html>"""
+        post = bh.analyze_html(html, BASE + "new.html", fake_checker)
+        chk = bh.new_post_checklist(post)
+        self.assertEqual(chk["missing"], [], chk)
+        bad = bh.new_post_checklist(load("bad.html", "osaka-hotel-2.html"))
+        self.assertIn("트립닷컴", bad["summary"])
+        self.assertIn("AdSense", bad["summary"])
+
+    def test_recent_from_feed(self):
+        feed = json.dumps({"feed": {"entry": [
+            {"title": {"$t": "새 글"}, "published": {"$t": "2026-12-29T10:00:00+09:00"},
+             "link": [{"rel": "alternate", "href": BASE + "new.html"}]},
+            {"title": {"$t": "옛 글"}, "published": {"$t": "2026-12-20T10:00:00+09:00"},
+             "link": [{"rel": "alternate", "href": BASE + "old.html"}]},
+        ]}})
+        recent = bh.collect_recent_from_feed("https://x/feed", fetcher=lambda u: feed, limit=1)
+        self.assertEqual(len(recent), 1)
+        self.assertEqual(recent[0]["published"], "2026-12-29")
+        self.assertEqual(bh.collect_recent_from_feed(
+            "https://x", fetcher=lambda u: (_ for _ in ()).throw(OSError())), [])
 
 
 if __name__ == "__main__":

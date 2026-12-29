@@ -28,6 +28,16 @@ STOPWORDS = {
     "the", "and", "for", "with", "this", "that", "from", "your", "you",
 }
 AFFILIATE_HINTS = ("trip.com", "myrealtrip", "마이리얼트립", "트립닷컴")
+DEFAULT_FEED = "https://www.omniscient.kr/feeds/posts/default?alt=json&max-results=25"
+# 정상 제휴 기준 (검증용 상수 — 리포트/대시보드에는 값을 저장하지 않음)
+_TRIP_EXPECTED = {"Allianceid": "11866842", "SID": "339241477", "trip_sub3": "D22803972"}
+_MRT_EXPECTED = {"mylink_id": "11443807", "utm_source": "mktpartner"}
+_EXPIRED_PATTERNS = [
+    r"(?:2024|2025)년[^.。]{0,25}(?:축제|할인|행사|이벤트|세일)",
+    r"(?:축제|할인|행사|이벤트|세일)[^.。]{0,25}(?:마감|종료|끝났)",
+    r"(?:신청|접수|예매)\s*(?:마감|종료)",
+    r"\d{1,2}월\s*\d{1,2}일까지\s*(?:할인|신청|접수|예매)",
+]
 
 
 # ---------- 수집 ----------
@@ -156,6 +166,62 @@ class LinkChecker:
         return status
 
 
+def collect_recent_from_feed(feed_url=DEFAULT_FEED, fetcher=fetch, limit=5):
+    """공개 피드(JSON)에서 최근 글 URL·발행일만 가져온다 (개별 페이지 요청 없음)."""
+    try:
+        data = json.loads(fetcher(feed_url))
+    except Exception:
+        return []
+    entries = (data.get("feed") or {}).get("entry") or []
+    recent = []
+    for en in entries:
+        link = next((l.get("href") for l in en.get("link", [])
+                     if l.get("rel") == "alternate"), None)
+        if not link:
+            continue
+        recent.append({
+            "url": link,
+            "published": ((en.get("published") or {}).get("$t") or "")[:10],
+            "title": ((en.get("title") or {}).get("$t") or ""),
+        })
+        if len(recent) >= limit:
+            break
+    return recent
+
+
+def _sanitize_link(url):
+    """쿼리(제휴 ID 등)를 제거한 링크 — 공개 리포트 안전용."""
+    p = urllib.parse.urlparse(url)
+    return urllib.parse.urlunparse((p.scheme, p.netloc, p.path, "", "", ""))
+
+
+def check_affiliate_link(href):
+    """제휴 링크 1개 검사. 문제 사유 목록 반환(정상=빈 목록, 제휴 아님=None)."""
+    p = urllib.parse.urlparse(href)
+    host = p.netloc.lower()
+    params = dict(urllib.parse.parse_qsl(p.query, keep_blank_values=True))
+    problems = []
+    if host == "trip.com" or host.endswith(".trip.com"):
+        if host != "kr.trip.com":
+            problems.append("트립닷컴 영문/비한국 도메인 링크 (kr.trip.com 아님)")
+        if p.path in ("", "/"):
+            problems.append("트립닷컴 홈 링크 (주제 직통 아님)")
+        if any(params.get(k) != v for k, v in _TRIP_EXPECTED.items()) \
+                or "trip_sub1" not in params:
+            problems.append("트립닷컴 제휴 파라미터 불일치/누락")
+        return problems
+    if "myrealtrip" in host:
+        if p.path.startswith("/offers"):
+            problems.append("마이리얼트립 /offers 오류 경로 (검색 직통 아님)")
+        elif not p.path.startswith("/search"):
+            problems.append("마이리얼트립 검색 직통 링크 아님")
+        if any(params.get(k) != v for k, v in _MRT_EXPECTED.items()) \
+                or not params.get("q"):
+            problems.append("마이리얼트립 제휴 파라미터 불일치/누락")
+        return problems
+    return None
+
+
 # ---------- HTML 분석 ----------
 class _Text(HTMLParser):
     def __init__(self):
@@ -231,9 +297,59 @@ def analyze_html(html_text, url, link_checker=None, check_links=True):
                 unchecked_links.append(link)  # 429 미조회 — 감점 없음
             elif st == 0 or st >= 400:
                 broken.append({"url": link, "status": st})
+    # --- 돈 새는 제휴/외부 링크 감시 ---
+    affiliate_problems, seen_prob = [], set()
+    has_kr_trip = has_mrt_search = False
+    external = []
+    for h in hrefs:
+        absu = urllib.parse.urljoin(url, h)
+        p = urllib.parse.urlparse(absu)
+        if p.scheme not in ("http", "https") or p.netloc == host:
+            continue
+        if absu not in external:
+            external.append(absu)
+        probs = check_affiliate_link(absu)
+        if probs is None:
+            continue
+        if not probs:
+            if p.netloc.lower() == "kr.trip.com":
+                has_kr_trip = True
+            if "myrealtrip" in p.netloc.lower():
+                has_mrt_search = True
+        for reason in probs:
+            key = (_sanitize_link(absu), reason)
+            if key not in seen_prob:
+                seen_prob.add(key)
+                affiliate_problems.append({"link": key[0], "reason": reason})
+    if check_links and link_checker:
+        for link in external:
+            st = link_checker(link)
+            if st is not None and (st == 0 or st >= 400):
+                kind = "제휴" if check_affiliate_link(link) is not None else "외부"
+                key = (_sanitize_link(link), f"깨진 {kind} 링크")
+                if key not in seen_prob:
+                    seen_prob.add(key)
+                    affiliate_problems.append(
+                        {"link": key[0], "reason": f"깨진 {kind} 링크 (HTTP {st})"})
     text = extract_text(html_text)
     char_count = len(re.sub(r"\s+", "", text))
     old_years = sorted(set(re.findall(r"\b(2024|2025)년", text)))
+    # --- 구연도·만료 ---
+    title_old_years = sorted(set(re.findall(r"\b(2024|2025)년", title)))
+    expired_expressions = []
+    for pat in _EXPIRED_PATTERNS:
+        for m in re.findall(pat, text):
+            phrase = m if isinstance(m, str) else " ".join(m)
+            if phrase and phrase not in expired_expressions:
+                expired_expressions.append(phrase[:40])
+    if title_old_years:
+        expiry_priority = 1
+    elif old_years:
+        expiry_priority = 2
+    elif expired_expressions:
+        expiry_priority = 3
+    else:
+        expiry_priority = None
 
     score = 100
     if broken:
@@ -268,6 +384,11 @@ def analyze_html(html_text, url, link_checker=None, check_links=True):
         "base64_svg": base64_svg, "old_years": old_years,
         "internal_links": len(internal), "broken_internal_links": broken,
         "unchecked_internal_links": unchecked_links, "status": "검사완료",
+        "affiliate_problems": affiliate_problems,
+        "has_kr_trip_direct": has_kr_trip, "has_myrealtrip_search": has_mrt_search,
+        "title_old_years": title_old_years,
+        "expired_expressions": expired_expressions[:5],
+        "expiry_priority": expiry_priority,
         "_tokens": tokenize(title), "_body_tokens": tokenize(text),
     }
 
@@ -312,14 +433,61 @@ def unchecked_post(url, reason="429 응답으로 미조회"):
         "adsense": 0, "affiliate_links": 0, "base64_svg": False,
         "old_years": [], "internal_links": 0, "broken_internal_links": [],
         "unchecked_internal_links": [], "_tokens": [], "_body_tokens": [],
+        "affiliate_problems": [], "has_kr_trip_direct": False,
+        "has_myrealtrip_search": False, "title_old_years": [],
+        "expired_expressions": [], "expiry_priority": None,
     }
 
 
-def build_report(posts, duplicates):
+def new_post_checklist(post):
+    """새 글 체크리스트 — 빠진 항목만 1줄 요약."""
+    missing = []
+    if not post.get("has_kr_trip_direct"):
+        missing.append("트립닷컴 kr 직통")
+    if not post.get("has_myrealtrip_search"):
+        missing.append("마이리얼트립 검색 직통")
+    if post.get("adsense", 0) < 3:
+        missing.append(f"AdSense {post.get('adsense', 0)}/3곳")
+    if post.get("internal_links", 0) < 3:
+        missing.append(f"내부링크 {post.get('internal_links', 0)}/3개")
+    if post.get("alt_missing"):
+        missing.append(f"사진 alt {post['alt_missing']}개 누락")
+    if not (120 <= post.get("meta_description_length", 0) <= 150):
+        missing.append(f"검색설명 {post.get('meta_description_length', 0)}자")
+    return {
+        "url": post["url"], "title": post["title"],
+        "published": post.get("published", ""),
+        "missing": missing,
+        "summary": "빠진 항목: " + ", ".join(missing) if missing else "체크리스트 통과",
+    }
+
+
+def build_report(posts, duplicates, recent=None, recent_count=5):
     ordered = sorted(posts, key=lambda x: (x["score"] is None, x["score"] or 0))
     clean = [{k: v for k, v in p.items() if not k.startswith("_")} for p in ordered]
     scored = [p["score"] for p in clean if p["score"] is not None]
     avg = round(sum(scored) / len(scored), 1) if scored else 0
+    affiliate_problems = [
+        {"post_url": p["url"], "post_title": p["title"], **prob}
+        for p in clean for prob in p.get("affiliate_problems", [])]
+    expiry_posts = sorted(
+        ({"url": p["url"], "title": p["title"], "priority": p["expiry_priority"],
+          "title_old_years": p.get("title_old_years", []),
+          "old_years": p.get("old_years", []),
+          "expired_expressions": p.get("expired_expressions", [])}
+         for p in clean if p.get("expiry_priority")),
+        key=lambda x: x["priority"])
+    by_url = {p["url"].rstrip("/"): p for p in clean}
+    if recent:
+        checklist_posts = []
+        for r in recent[:recent_count]:
+            p = by_url.get(r["url"].rstrip("/"))
+            if p:
+                checklist_posts.append({**p, "published": r.get("published", "")})
+    else:  # 피드 실패 시 사이트맵 앞부분(최신순 가정) 사용
+        checklist_posts = clean[:recent_count]
+    checklist = [new_post_checklist(p) for p in checklist_posts
+                 if p.get("score") is not None]
     return {
         "generated_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
         "site": "https://" + SITE_HOST,
@@ -329,8 +497,13 @@ def build_report(posts, duplicates):
             "posts_with_issues": sum(1 for p in clean if p["issues"]),
             "broken_links": sum(len(p["broken_internal_links"]) for p in clean),
             "duplicate_pairs": len(duplicates),
+            "affiliate_problems": len(affiliate_problems),
+            "expiry_posts": len(expiry_posts),
         },
         "posts": clean, "duplicates": duplicates,
+        "affiliate_problems": affiliate_problems,
+        "expiry_posts": expiry_posts,
+        "new_post_checklist": checklist,
     }
 
 
@@ -357,6 +530,21 @@ def render_dashboard(report):
             f'<a href="{e(d["b_url"])}">{e(d["b_title"])}</a>'
             f'<div class="meta">제목 {d["title_similarity"]}% · 본문 {d["body_similarity"]}% · '
             f'공통 키워드: {e(", ".join(d["shared_keywords"]))}</div></li>')
+    aff = [f'<li><a href="{e(a["post_url"])}">{e(a["post_title"])}</a>'
+           f'<div class="issues">{e(a["reason"])}</div>'
+           f'<div class="meta">{e(a["link"])}</div></li>'
+           for a in report.get("affiliate_problems", [])]
+    exp = []
+    for x in report.get("expiry_posts", []):
+        label = {1: "제목 구연도", 2: "본문 구연도", 3: "만료 표현"}[x["priority"]]
+        detail = ", ".join(y + "년" for y in x["old_years"]) or \
+            ", ".join(x["expired_expressions"])
+        exp.append(f'<li><b>[{label}]</b> <a href="{e(x["url"])}">{e(x["title"])}</a>'
+                   f'<div class="meta">{e(detail)}</div></li>')
+    chk = [f'<li><a href="{e(c["url"])}">{e(c["title"])}</a>'
+           f'<div class="{"meta" if not c["missing"] else "issues"}">'
+           f'{e(c["published"] + " · " if c["published"] else "")}{e(c["summary"])}</div></li>'
+           for c in report.get("new_post_checklist", [])]
     return f"""<!DOCTYPE html>
 <html lang="ko"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -384,7 +572,15 @@ ul{{background:#fff;border-radius:10px;padding:12px 12px 12px 32px}} li{{margin:
 <div class="card"><b>{s["broken_links"]}</b><span>깨진 내부링크</span></div>
 <div class="card"><b>{s["duplicate_pairs"]}</b><span>중복 의심 쌍</span></div>
 <div class="card"><b>{s.get("unchecked_posts", 0)}</b><span>미조회 글</span></div>
+<div class="card"><b>{s.get("affiliate_problems", 0)}</b><span>제휴 링크 문제</span></div>
+<div class="card"><b>{s.get("expiry_posts", 0)}</b><span>구연도·만료 글</span></div>
 </div>
+<h2>새 글 체크리스트 (최근 글)</h2>
+<ul>{''.join(chk) or '<li>최근 글 없음</li>'}</ul>
+<h2>돈 새는 제휴 링크</h2>
+<ul>{''.join(aff) or '<li>제휴 링크 문제 없음</li>'}</ul>
+<h2>구연도·만료 글 (우선순위순)</h2>
+<ul>{''.join(exp) or '<li>구연도·만료 글 없음</li>'}</ul>
 <h2>글별 점수 (낮은 순 — 먼저 고칠 글)</h2>
 <table>{''.join(rows) or '<tr><td>글 없음</td></tr>'}</table>
 <h2>중복 의심 글 쌍</h2>
@@ -412,6 +608,9 @@ def main(argv=None):
                     help="글 요청 사이 딜레이 초 (429 방지, 기본 0.7)")
     ap.add_argument("--link-delay", type=float, default=0.2,
                     help="링크 상태 확인 요청 사이 딜레이 초 (기본 0.2)")
+    ap.add_argument("--feed", default=DEFAULT_FEED,
+                    help="최근 글 확인용 공개 피드 JSON (빈 값이면 사용 안 함)")
+    ap.add_argument("--recent", type=int, default=5, help="새 글 체크리스트 글 수")
     args = ap.parse_args(argv)
 
     urls = collect_post_urls(args.sitemap, limit=args.limit)
@@ -433,7 +632,9 @@ def main(argv=None):
             continue
         posts.append(analyze_html(page, url, checker, check_links=not args.no_link_check))
         print(f"[{i}/{len(urls)}] {posts[-1]['score']}점 {url}")
-    report = build_report(posts, find_duplicates(posts, args.threshold))
+    recent = collect_recent_from_feed(args.feed, limit=args.recent) if args.feed else []
+    report = build_report(posts, find_duplicates(posts, args.threshold),
+                          recent=recent, recent_count=args.recent)
     write_outputs(report, args.out)
     print(json.dumps(report["summary"], ensure_ascii=False))
     return 0
