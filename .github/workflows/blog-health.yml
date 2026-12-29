@@ -1,14 +1,16 @@
-# blog-health 워크플로 — 이 파일을 저장소의 .github/workflows/blog-health.yml 로 복사해서 사용
-# 매일 05:00 KST 자동 실행 + Actions 탭에서 수동 실행 가능
 name: 블로그 건강검진
 
 on:
   schedule:
-    - cron: "0 20 * * *"   # 매일 05:00 KST (UTC 20:00)
-  workflow_dispatch: {}    # 수동 실행 버튼
+    - cron: "0 20 * * *"
+  workflow_dispatch: {}
 
 permissions:
-  contents: write          # 리포트 커밋 권한
+  contents: write
+
+concurrency:
+  group: blog-health
+  cancel-in-progress: false
 
 jobs:
   check:
@@ -16,6 +18,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
@@ -34,17 +39,20 @@ jobs:
             blog-health/dashboard.html
           if-no-files-found: ignore
 
-      - name: 변경 있을 때만 커밋
+      - name: 리포트 커밋
         if: always()
         run: |
+          set -e
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
+          ls -la blog-health/
           for f in blog-health/report.json blog-health/dashboard.html; do
             [ -f "$f" ] && git add "$f"
           done
           if git diff --cached --quiet; then
             echo "변경 없음 — 커밋 생략"
-          else
-            git commit -m "블로그 건강검진 리포트 갱신 $(date -u +%F)"
-            git push
+            exit 0
           fi
+          git commit -m "블로그 건강검진 리포트 갱신 $(date -u +%F)"
+          git pull --rebase origin main
+          git push origin HEAD:main
