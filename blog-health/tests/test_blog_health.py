@@ -226,5 +226,62 @@ class TestExpiryAndChecklist(unittest.TestCase):
             "https://x", fetcher=lambda u: (_ for _ in ()).throw(OSError())), [])
 
 
+class TestSpeed(unittest.TestCase):
+    def test_cache_and_affiliate_query_dedup(self):
+        calls = []
+        def opener(req, timeout=None):
+            calls.append(req.full_url)
+            return _Resp(status=200)
+        c = bh.LinkChecker(delay=0, sleep=lambda x: None, opener=opener)
+        self.assertEqual(c.timeout, 5)
+        c("https://kr.trip.com/hotels/osaka?q=1")
+        c("https://kr.trip.com/hotels/osaka?q=2")  # 쿼리만 다름 -> 캐시
+        c("https://kr.trip.com/hotels/osaka?q=1")
+        self.assertEqual(len(calls), 1)
+
+    def test_check_many_dedups(self):
+        calls = []
+        def opener(req, timeout=None):
+            calls.append(req.full_url)
+            return _Resp(status=200)
+        c = bh.LinkChecker(delay=0, sleep=lambda x: None, opener=opener)
+        urls = [f"https://example.com/{i % 3}" for i in range(30)]
+        out = c.check_many(urls)
+        self.assertEqual(len(calls), 3)  # 같은 URL 1회만
+        self.assertTrue(all(v == 200 for v in out.values()))
+        self.assertLessEqual(c.max_workers, 5)
+
+    def test_collect_targets_scope(self):
+        page = f"""<html><body>
+        <a href="{BASE}known.html">아는 내부</a>
+        <a href="{BASE}unknown.html">모르는 내부</a>
+        <a href="{GOOD_TRIP}">제휴</a>
+        <a href="https://example.com/ext">일반 외부</a></body></html>"""
+        known = {(BASE + "known.html").rstrip("/"), (BASE + "post.html").rstrip("/")}
+        targets = bh.collect_link_targets([(BASE + "post.html", page)], known)
+        self.assertIn(BASE + "unknown.html", targets)
+        self.assertNotIn(BASE + "known.html", targets)      # 사이트맵 글 생략
+        self.assertNotIn("https://example.com/ext", targets)  # 일반 외부 생략(기본)
+        self.assertTrue(any("trip.com" in t for t in targets))
+        targets2 = bh.collect_link_targets([(BASE + "post.html", page)], known,
+                                           check_external=True)
+        self.assertIn("https://example.com/ext", targets2)
+
+    def test_analyze_skips_known_and_external(self):
+        checked = []
+        def checker(u):
+            checked.append(u)
+            return 404
+        html = f"""<html><body><h1>글</h1>
+        <a href="{BASE}known.html">내부</a>
+        <a href="https://example.com/gone">외부</a></body></html>"""
+        post = bh.analyze_html(html, BASE + "post.html", checker,
+                               check_external=False,
+                               known_urls={(BASE + "known.html").rstrip("/")})
+        self.assertEqual(checked, [])  # 둘 다 상태 확인 생략
+        self.assertEqual(post["broken_internal_links"], [])
+        self.assertEqual(post["affiliate_problems"], [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

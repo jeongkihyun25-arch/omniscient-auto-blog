@@ -9,7 +9,9 @@ import html as html_mod
 import json
 import re
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -117,28 +119,40 @@ def collect_post_urls(sitemap_url=DEFAULT_SITEMAP, fetcher=fetch, limit=0):
 
 # ---------- 링크 상태 ----------
 class LinkChecker:
-    """링크 상태 확인. 요청 사이 딜레이 + 429 시 백오프 재시도.
+    """링크 상태 확인. 같은 URL은 캐시로 1회만, 최대 5개 병렬 확인.
 
-    429가 끝까지 풀리지 않으면 None(미조회)을 반환해 깨진 링크로 오판하지 않는다.
+    제휴 링크는 쿼리를 뺀 주소로 캐시해 글마다 키워드만 다른 링크를
+    반복 확인하지 않는다. 429가 끝까지 풀리지 않으면 None(미조회).
     """
 
-    def __init__(self, timeout=10, delay=0.2, max_retries=3, sleep=time.sleep, opener=None):
+    def __init__(self, timeout=5, delay=0.2, max_retries=3, sleep=time.sleep,
+                 opener=None, max_workers=5):
         self.cache, self.timeout = {}, timeout
         self.delay, self.max_retries, self.sleep = delay, max_retries, sleep
         self.opener = opener or urllib.request.urlopen
+        self.max_workers = max(1, min(max_workers, 5))
+        self._lock = threading.Lock()
         self._requested = False
+
+    @staticmethod
+    def _cache_key(url):
+        p = urllib.parse.urlparse(url)
+        host = p.netloc.lower()
+        if host.endswith("trip.com") or "myrealtrip" in host:
+            return urllib.parse.urlunparse((p.scheme, p.netloc, p.path, "", "", ""))
+        return url.split("#")[0]
 
     def _request_once(self, url, method):
         req = urllib.request.Request(url, headers=UA, method=method)
         with self.opener(req, timeout=self.timeout) as r:
             return r.status
 
-    def __call__(self, url):
-        if url in self.cache:
-            return self.cache[url]
-        if self._requested and self.delay > 0:
-            self.sleep(self.delay)
-        self._requested = True
+    def _check_uncached(self, url):
+        with self._lock:
+            wait = self.delay if self._requested else 0
+            self._requested = True
+        if wait > 0:
+            self.sleep(wait)
         status = None
         for method in ("HEAD", "GET"):
             attempt = 0
@@ -149,7 +163,7 @@ class LinkChecker:
                 except urllib.error.HTTPError as e:
                     if e.code == 429:
                         if attempt >= self.max_retries:
-                            status = None  # 미조회 (깨진 링크 아님)
+                            status = None
                             break
                         backoff = 2 ** (attempt + 1)
                         self.sleep(max(backoff, _retry_after_seconds(e.headers, backoff)))
@@ -162,8 +176,30 @@ class LinkChecker:
                     break
             if status is None or method == "GET" or status not in (403, 405, 501):
                 break
-        self.cache[url] = status
         return status
+
+    def __call__(self, url):
+        key = self._cache_key(url)
+        with self._lock:
+            if key in self.cache:
+                return self.cache[key]
+        status = self._check_uncached(url)
+        with self._lock:
+            self.cache[key] = status
+        return status
+
+    def check_many(self, urls):
+        """중복 제거 후 최대 5개 병렬 확인. {url: status} 반환."""
+        uniq, seen = [], set()
+        for u in urls:
+            k = self._cache_key(u)
+            if k not in seen:
+                seen.add(k); uniq.append(u)
+        todo = [u for u in uniq if self._cache_key(u) not in self.cache]
+        if todo:
+            with ThreadPoolExecutor(max_workers=self.max_workers) as ex:
+                list(ex.map(self.__call__, todo))
+        return {u: self.cache.get(self._cache_key(u)) for u in urls}
 
 
 def collect_recent_from_feed(feed_url=DEFAULT_FEED, fetcher=fetch, limit=5):
@@ -260,7 +296,8 @@ def _first(pattern, text, flags=re.I | re.S):
     return m.group(1).strip() if m else ""
 
 
-def analyze_html(html_text, url, link_checker=None, check_links=True):
+def analyze_html(html_text, url, link_checker=None, check_links=True,
+                 check_external=True, known_urls=None):
     issues = []
     title = html_mod.unescape(re.sub(r"<[^>]+>", "", _first(r"<h1[^>]*>(.*?)</h1>", html_text)
                                      or _first(r"<title[^>]*>(.*?)</title>", html_text))).strip()
@@ -292,6 +329,8 @@ def analyze_html(html_text, url, link_checker=None, check_links=True):
     broken, unchecked_links = [], []
     if check_links and link_checker:
         for link in internal:
+            if known_urls and link.rstrip("/") in known_urls:
+                continue  # 사이트맵에 있는 글 = 존재 확인됨, 요청 생략
             st = link_checker(link)
             if st is None:
                 unchecked_links.append(link)  # 429 미조회 — 감점 없음
@@ -322,7 +361,10 @@ def analyze_html(html_text, url, link_checker=None, check_links=True):
                 seen_prob.add(key)
                 affiliate_problems.append({"link": key[0], "reason": reason})
     if check_links and link_checker:
-        for link in external:
+        # 기본: 제휴 링크만 상태 확인, 일반 외부 링크는 패턴 검사만
+        targets = external if check_external else [
+            l for l in external if check_affiliate_link(l) is not None]
+        for link in targets:
             st = link_checker(link)
             if st is not None and (st == 0 or st >= 400):
                 kind = "제휴" if check_affiliate_link(link) is not None else "외부"
@@ -597,6 +639,33 @@ def write_outputs(report, out_dir):
     (out / "dashboard.html").write_text(render_dashboard(report), encoding="utf-8")
 
 
+def collect_link_targets(pages, known_urls, check_external=False):
+    """검사할 링크만 모은다: 사이트맵에 없는 내부 링크 + 제휴 링크
+    (+옵션 시 일반 외부 링크). 중복은 LinkChecker 캐시가 제거."""
+    targets = []
+    for url, page in pages:
+        if page is None:
+            continue
+        host = urllib.parse.urlparse(url).netloc or SITE_HOST
+        for h in re.findall(r'<a\b[^>]+href=["\']([^"\']+)["\']', page, re.I):
+            absu = urllib.parse.urljoin(url, html_mod.unescape(h)).split("#")[0]
+            pp = urllib.parse.urlparse(absu)
+            if pp.scheme not in ("http", "https"):
+                continue
+            if pp.netloc == host:
+                if absu.rstrip("/") not in known_urls and absu.rstrip("/") != url.rstrip("/"):
+                    targets.append(absu)
+            elif check_external or check_affiliate_link(absu) is not None:
+                targets.append(absu)
+    return targets
+
+
+def _elapsed(start):
+    sec = int(time.monotonic() - start)
+    return f"{sec // 60:02d}:{sec % 60:02d}"
+
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="블로그 건강검진 + 중복글 탐지기")
     ap.add_argument("--sitemap", default=DEFAULT_SITEMAP)
@@ -611,27 +680,45 @@ def main(argv=None):
     ap.add_argument("--feed", default=DEFAULT_FEED,
                     help="최근 글 확인용 공개 피드 JSON (빈 값이면 사용 안 함)")
     ap.add_argument("--recent", type=int, default=5, help="새 글 체크리스트 글 수")
+    ap.add_argument("--check-external-links", action="store_true",
+                    help="일반 외부 링크도 상태 확인 (기본: 제휴·내부만, 나머지는 패턴 검사만)")
     args = ap.parse_args(argv)
 
+    start = time.monotonic()
     urls = collect_post_urls(args.sitemap, limit=args.limit)
+    known_urls = {u.rstrip("/") for u in urls}
     checker = LinkChecker(delay=args.link_delay)
-    posts = []
+    pages = []  # (url, html 또는 None)
+    unchecked = {}
     for i, url in enumerate(urls, 1):
         if i > 1 and args.delay > 0:
             time.sleep(args.delay)
         try:
-            page = fetch(url)
+            pages.append((url, fetch(url)))
         except urllib.error.HTTPError as ex:
             reason = "429 응답 (재시도 후에도 제한)" if ex.code == 429 else f"HTTP {ex.code}"
-            print(f"[{i}/{len(urls)}] 미조회 {url}: {reason}", file=sys.stderr)
-            posts.append(unchecked_post(url, reason))
-            continue
+            unchecked[url] = reason; pages.append((url, None))
         except Exception as ex:
-            print(f"[{i}/{len(urls)}] 미조회 {url}: {ex}", file=sys.stderr)
-            posts.append(unchecked_post(url, str(ex)[:80]))
+            unchecked[url] = str(ex)[:80]; pages.append((url, None))
+        if i % 25 == 0 or i == len(urls):
+            print(f"[수집 {i}/{len(urls)} · 경과 {_elapsed(start)}]", flush=True)
+    if not args.no_link_check:
+        targets = collect_link_targets(pages, known_urls, args.check_external_links)
+        print(f"[링크 확인 {len(set(targets))}개 · 경과 {_elapsed(start)}]", flush=True)
+        checker.check_many(targets)
+    posts = []
+    for i, (url, page) in enumerate(pages, 1):
+        if page is None:
+            print(f"[{i}/{len(urls)} · {_elapsed(start)}] 미조회 {url}: {unchecked[url]}",
+                  file=sys.stderr)
+            posts.append(unchecked_post(url, unchecked[url]))
             continue
-        posts.append(analyze_html(page, url, checker, check_links=not args.no_link_check))
-        print(f"[{i}/{len(urls)}] {posts[-1]['score']}점 {url}")
+        posts.append(analyze_html(page, url, checker,
+                                  check_links=not args.no_link_check,
+                                  check_external=args.check_external_links,
+                                  known_urls=known_urls))
+        if i % 25 == 0 or i == len(urls):
+            print(f"[분석 {i}/{len(urls)} · 경과 {_elapsed(start)}]", flush=True)
     recent = collect_recent_from_feed(args.feed, limit=args.recent) if args.feed else []
     report = build_report(posts, find_duplicates(posts, args.threshold),
                           recent=recent, recent_count=args.recent)
