@@ -3,7 +3,7 @@ name: Blogger Automation with Naver Search
 on:
   schedule:
     # 이틀에 1번 (홀수 날 1, 3, 5...), 한국 시간 오후 2시 17분 실행 (UTC 05:17 = KST 14:17)
-    - cron: '17 5 1-31/2 * *'
+    - cron: '17 5 * * *'
   workflow_dispatch:
 
 concurrency:
