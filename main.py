@@ -125,16 +125,20 @@ def generate_alt_text(keyword, context):
 
 
 def humanize_text(text):
+    # 랜덤 30% 치환 때문에 ~습니다/~해요가 섞이던 문제를 막고 해요체로 일관 정리한다.
     replacements = [
-        ("합니다.", "해요."),
-        ("입니다.", "이죠."),
         ("중요합니다.", "꽤 중요해요."),
         ("추천합니다.", "추천해요."),
-        ("좋습니다.", "편해요.")
+        ("좋습니다.", "편해요."),
+        ("있습니다.", "있어요."),
+        ("없습니다.", "없어요."),
+        ("됩니다.", "돼요."),
+        ("합니다.", "해요."),
+        ("입니다.", "이에요."),
+        ("일쑤입니다.", "일쑤예요."),
     ]
     for a, b in replacements:
-        if random.random() < 0.3:
-            text = text.replace(a, b)
+        text = text.replace(a, b)
     return text
 
 
