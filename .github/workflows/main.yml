@@ -1,17 +1,128 @@
 name: Blogger Automation with Naver Search
 
+# ─────────────────────────────────────────────────────────────────────────────
+# 하루 1편 자동 발행 · 발행 시각 랜덤화 (2027-01-01 개편)
+#
+# · 흐름: gate 작업이 "오늘의 랜덤 발행 시각"을 판정하고, 발행할 때가 되면 build 작업이 글을 올린다.
+# · 랜덤 시각: 매일 09:00~23:59 KST(한국 시간) 중 아무 분이나 하나.
+#   날짜 문자열의 해시로 정하므로, 같은 날 여러 트리거가 떠도 모두 같은 목표 시각을 본다.
+# · 하루 한 편 보장: 오늘 이미 발행된 글이 있으면(.last_published 파일 또는 공개 피드의 최신 글 날짜)
+#   gate가 건너뛴다. GitHub 예약 실행이 몇 시간 늦게 도착해도 중복 발행되지 않는다.
+# · cron은 UTC 기준이다. 아래 5개는 UTC 00·03·06·09·12시 7분 = KST 09·12·15·18·21시 7분.
+#   (정시(0분) cron은 GitHub이 혼잡 시간대로 미루는 경향이 있어 7분으로 피했다.)
+#   깨어난 시각이 목표 시각보다 3시간 넘게 이르면 그 트리거는 바로 넘기고,
+#   3시간 이내면 그만큼 대기한다. 최대 180분 대기라 러너 6시간 한도 안에서 안전하다.
+# · 수동 실행(workflow_dispatch)은 대기·랜덤 없이 바로 발행한다.
+# ─────────────────────────────────────────────────────────────────────────────
 on:
   schedule:
-    # 이틀에 1번 (홀수 날 1, 3, 5...), 한국 시간 오후 2시 17분 실행 (UTC 05:17 = KST 14:17)
-    - cron: '17 5 * * *'
+    - cron: '7 0 * * *'   # KST 09:07
+    - cron: '7 3 * * *'   # KST 12:07
+    - cron: '7 6 * * *'   # KST 15:07
+    - cron: '7 9 * * *'   # KST 18:07
+    - cron: '7 12 * * *'  # KST 21:07
   workflow_dispatch:
 
 concurrency:
   group: blog-automation
-  cancel-in-progress: true
+  # 예약 실행끼리는 서로 기다려 중복 발행을 막고(false), 수동 실행은 돌고 있는 예약 실행을 취소하고 바로 돈다(true).
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
 
 jobs:
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: 오늘의 랜덤 발행 시각 판정 (gate)
+        id: decide
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python3 - <<'PY'
+          import os, sys, json, time, datetime, hashlib, urllib.request
+
+          KST = datetime.timezone(datetime.timedelta(hours=9))
+          EVENT = os.environ.get("EVENT_NAME", "")
+          now = datetime.datetime.now(KST)
+          today = now.date().isoformat()
+
+
+          def out(run, reason):
+              print(reason, flush=True)
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+                  f.write("run=%s\n" % ("true" if run else "false"))
+              sys.exit(0)
+
+
+          # 1) 오늘 이미 발행했는지 — 저장 파일과 공개 피드 두 곳에서 확인한다.
+          state = ""
+          try:
+              with open(".last_published", encoding="utf-8") as f:
+                  state = f.read().strip()
+          except FileNotFoundError:
+              pass
+          if state[:10] == today:
+              out(False, "[gate] 이미 오늘 발행됨(.last_published=%s) → 건너뜀" % state)
+
+
+          def feed_latest_date():
+              url = ("https://www.omniscient.kr/feeds/posts/default?alt=json&max-results=1"
+                     "&orderby=published&nocache=" + str(int(time.time())))
+              req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (omniscient-auto-blog gate)"})
+              with urllib.request.urlopen(req, timeout=25) as r:
+                  data = json.loads(r.read().decode("utf-8"))
+              entries = data.get("feed", {}).get("entry", [])
+              if not entries:
+                  return None
+              return datetime.datetime.fromisoformat(entries[0]["published"]["$t"]).astimezone(KST).date().isoformat()
+
+
+          latest = None
+          for attempt in range(1, 4):
+              try:
+                  latest = feed_latest_date()
+                  break
+              except Exception as e:
+                  print("[gate] 피드 확인 실패 %d/3: %s" % (attempt, e), flush=True)
+                  time.sleep(10)
+
+          if latest == today:
+              out(False, "[gate] 이미 오늘 발행됨(공개 피드 최신 글 %s) → 건너뜀" % latest)
+          if latest is None:
+              if EVENT == "schedule":
+                  out(False, "[gate] 피드 확인 불가 → 중복 발행을 막기 위해 건너뜀")
+              print("[gate] 피드 확인 불가 — 수동 실행이라 그대로 진행", flush=True)
+          else:
+              print("[gate] 공개 피드 최신 글 날짜: %s (오늘 %s)" % (latest, today), flush=True)
+
+          # 2) 수동 실행은 대기 없이 바로 발행
+          if EVENT != "schedule":
+              out(True, "[gate] 수동 실행(%s) → 바로 발행" % EVENT)
+
+          # 3) 오늘의 랜덤 시각: 09:00~23:59 KST, 날짜 해시로 고정
+          seed = hashlib.sha256(("omniscient-daily-publish:" + today).encode()).hexdigest()
+          offset = int(seed[:8], 16) % 900
+          target = datetime.datetime.combine(now.date(), datetime.time(9, 0), KST) + datetime.timedelta(minutes=offset)
+          wait = int((target - now).total_seconds())
+          print("[gate] 오늘(%s) 목표 발행 시각 %s KST / 현재 %s KST (차이 %d분)" % (
+              today, target.strftime("%H:%M"), now.strftime("%H:%M"), wait // 60), flush=True)
+
+          if wait <= 0:
+              out(True, "[gate] 목표 시각이 지났으니 지금 발행")
+          if wait > 180 * 60:
+              out(False, "[gate] 목표 시각까지 3시간 넘게 남음 → 다음 트리거로 넘김")
+          print("[gate] 목표 시각까지 %d분 대기" % (wait // 60), flush=True)
+          time.sleep(wait)
+          out(True, "[gate] 목표 시각 도달 → 발행")
+          PY
+
   build:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -35,16 +146,52 @@ jobs:
           python -m pip install --upgrade pip
           pip install requests selenium webdriver-manager google-generativeai google-api-python-client google-auth-oauthlib
 
+      - name: Restore Blogger token (if base64 provided)
+        env:
+          BLOGGER_TOKEN_PKL: ${{ secrets.BLOGGER_TOKEN_PKL }}
+        run: |
+          python3 - <<'PY'
+          import base64, os, pathlib
+
+          raw = os.environ.get("BLOGGER_TOKEN_PKL", "").strip()
+          if not raw:
+              print("[token] BLOGGER_TOKEN_PKL 비어 있음 — 기존 파일 사용", flush=True)
+              raise SystemExit(0)
+
+          target = pathlib.Path("token.pickle")
+          if target.exists():
+              print("[token] token.pickle 이미 존재함", flush=True)
+              raise SystemExit(0)
+
+          try:
+              data = base64.b64decode(raw, validate=True)
+              target.write_bytes(data)
+              print("[token] base64 → token.pickle 복원 완료 (%d bytes)" % len(data), flush=True)
+          except Exception as e:
+              print("[token] base64 디코딩 생략(%s) — 스크립트 환경변수 처리 위임" % e, flush=True)
+          PY
+
       - name: Run Script
+        id: run_script
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           BLOG_ID: ${{ secrets.BLOG_ID }}
           BLOGGER_TOKEN_PKL: ${{ secrets.BLOGGER_TOKEN_PKL }}
         run: python main.py
 
+      - name: Record publish date
+        if: success()
+        run: TZ=Asia/Seoul date +%Y-%m-%d > .last_published
+
       - name: Commit and Push changes
+        if: success()
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git add keywords_queue.txt
+          git pull --rebase --autostash origin main
+          FILES=".last_published"
+          if [ -f keywords_queue.txt ]; then
+            FILES="keywords_queue.txt .last_published"
+          fi
+          git add $FILES
           git diff --quiet && git diff --staged --quiet || (git commit -m "Update keyword queue: Consumed one [skip ci]" && git push)
